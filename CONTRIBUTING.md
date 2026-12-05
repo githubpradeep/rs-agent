@@ -42,6 +42,14 @@ cargo test --all-targets --all-features
 All four must be clean. Please don't submit a PR with `#[allow(...)]` added just to silence
 clippy unless the lint is a genuine false positive — explain why in the PR description if so.
 
+On macOS or Linux, run the offline CLI and terminal regressions after changes
+to streaming, cancellation, permissions, or file undo:
+
+```sh
+cargo build --bin rs-agent
+python3 scripts/test-reliability.py target/debug/rs-agent
+```
+
 ## PR expectations
 
 - Keep PRs focused — one logical change per PR is much easier to review than a grab-bag.

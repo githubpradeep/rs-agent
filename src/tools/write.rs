@@ -59,8 +59,6 @@ impl AgentTool for WriteTool {
 
         let path = parsed.file_path.clone();
         crate::tools::mutation_queue::with_file_lock(&path, || async {
-            let _ = crate::tools::turn_snapshot::track(&path);
-
             if let Some(parent) = std::path::Path::new(&path).parent() {
                 if !parent.as_os_str().is_empty() {
                     if let Err(e) = fs::create_dir_all(parent).await {
@@ -73,7 +71,7 @@ impl AgentTool for WriteTool {
                 }
             }
 
-            match atomic_write(&path, &parsed.content).await {
+            match crate::tools::turn_snapshot::write_file(&path, parsed.content.as_bytes(), None) {
                 Ok(_) => {
                     let body = format!(
                         "Successfully wrote {} bytes to {}",
@@ -88,30 +86,4 @@ impl AgentTool for WriteTool {
         })
         .await
     }
-}
-
-/// Write via temp file + rename so mid-crash doesn't leave truncated content.
-pub async fn atomic_write(path: &str, content: &str) -> Result<(), String> {
-    atomic_write_bytes(path, content.as_bytes()).await
-}
-
-/// Binary-safe atomic write (temp + rename).
-pub async fn atomic_write_bytes(path: &str, content: &[u8]) -> Result<(), String> {
-    let p = std::path::Path::new(path);
-    let parent = p.parent().filter(|x| !x.as_os_str().is_empty());
-    let tmp = match parent {
-        Some(dir) => {
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-            dir.join(format!(".{name}.rs-agent.tmp"))
-        }
-        None => std::path::PathBuf::from(format!(".{path}.rs-agent.tmp")),
-    };
-    fs::write(&tmp, content)
-        .await
-        .map_err(|e| format!("temp write: {e}"))?;
-    fs::rename(&tmp, path).await.map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("rename: {e}")
-    })?;
-    Ok(())
 }

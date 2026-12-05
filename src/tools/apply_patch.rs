@@ -81,8 +81,6 @@ impl AgentTool for ApplyPatchTool {
         }
 
         crate::tools::mutation_queue::with_file_lock(&path, || async {
-            let _ = crate::tools::turn_snapshot::track(&path);
-
             let original = match fs::read_to_string(&path).await {
                 Ok(c) => c,
                 Err(e) => return ToolExecuteResult::error(format!("Failed to read {path}: {e}")),
@@ -96,7 +94,11 @@ impl AgentTool for ApplyPatchTool {
             };
 
             let diff_preview = crate::tools::diffutil::unified_diff(&path, &original, &updated);
-            match fs::write(&path, &updated).await {
+            match crate::tools::turn_snapshot::write_file(
+                &path,
+                updated.as_bytes(),
+                Some(original.as_bytes()),
+            ) {
                 Ok(_) => {
                     let body = format!(
                         "Successfully applied patch to {} ({} hunk{})\n\n{}",

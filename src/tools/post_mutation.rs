@@ -243,12 +243,6 @@ pub fn register_shared_diagnostics(diags: SharedDiagnostics) {
     let _ = SHARED_DIAGS.set(diags);
 }
 
-/// Track file for turn snapshot then run after_mutation.
-pub async fn prepare_and_finalize(path: &str, result_content: String) -> String {
-    let _ = crate::tools::turn_snapshot::track(path);
-    after_mutation(path, result_content).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -737,10 +737,13 @@ impl App {
 
         frame.render_widget(input, area);
 
-        if matches!(
-            self.input_mode,
-            InputMode::Insert | InputMode::Waiting | InputMode::ApiKey | InputMode::Question
-        ) {
+        if area.width >= 3
+            && area.height >= 2
+            && matches!(
+                self.input_mode,
+                InputMode::Insert | InputMode::Waiting | InputMode::ApiKey | InputMode::Question
+            )
+        {
             let cursor_len = if self.picker_active {
                 match self.picker_mode {
                     PickerMode::File | PickerMode::Dir => {
@@ -756,7 +759,9 @@ impl App {
             } else {
                 self.input.chars().count()
             };
-            let x = (cursor_len as u16 + 1).min(area.width.max(1).saturating_sub(2));
+            let x = cursor_len
+                .saturating_add(1)
+                .min(usize::from(area.width - 2)) as u16;
             frame.set_cursor_position(ratatui::layout::Position::new(area.x + x, area.y + 1));
         }
     }

@@ -526,18 +526,13 @@ impl App {
                     }
                 }
             }
-            "/revert" => match crate::tools::turn_snapshot::restore_last_turn() {
-                Ok(n) => {
-                    self.status = format!("restored {n} file(s) from turn");
-                    self.push_system(format!(
-                        "Reverted last turn snapshot ({n} file(s) restored)."
-                    ));
+            "/revert" => {
+                if self.agent_turn_active {
+                    self.push_system("Wait for this session to finish before reverting.");
+                } else if self.command_tx.send(AppCommand::Revert).is_err() {
+                    self.push_system("Revert failed: session is no longer running.");
                 }
-                Err(e) => {
-                    self.status = "revert failed".into();
-                    self.push_system(format!("Revert failed: {e}"));
-                }
-            },
+            }
             "/new" => {
                 self.start_new_project_session();
             }
@@ -746,7 +741,17 @@ impl App {
         self.follow_bottom = true;
         self.unseen_done = false;
         self.status = "thinking...".to_string();
-        let _ = self.command_tx.send(AppCommand::Submit { text: expanded });
+        self.abort_flag.clear();
+        if self
+            .command_tx
+            .send(AppCommand::Submit { text: expanded })
+            .is_err()
+        {
+            self.agent_turn_active = false;
+            self.input_mode = InputMode::Insert;
+            self.status = "session worker stopped".into();
+            self.push_system("Session worker stopped. Start a new session to continue.");
+        }
     }
 
     /// Expands any `#somedir` tokens in `text` into a short, non-recursive

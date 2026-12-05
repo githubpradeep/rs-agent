@@ -168,6 +168,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut cli = Cli::parse();
 
+    if cli.list_sessions {
+        let store = SessionStore::new();
+        match store.list_summaries() {
+            Ok(mut sessions) => {
+                if sessions.is_empty() {
+                    println!("No saved sessions.");
+                    println!("Tip: chat in the TUI, then quit — you'll see a resume command.");
+                } else {
+                    sessions.sort_by(|a, b| b.id.cmp(&a.id));
+                    println!("Saved sessions (newest first):");
+                    println!("  {:<22}  {:>4}  title", "ID (use with -r)", "msgs");
+                    for s in sessions.iter().take(30) {
+                        let short = SessionStore::short_id(&s.id);
+                        let title = s.title.as_deref().unwrap_or("(untitled)");
+                        println!(
+                            "  {:<22}  {:>4}  {} ({})",
+                            short, s.message_count, title, s.model
+                        );
+                    }
+                    if let Some(latest) = sessions.first() {
+                        println!();
+                        println!("Resume latest:  rs-agent -r latest");
+                        println!(
+                            "Resume this:    rs-agent -r {}",
+                            SessionStore::short_id(&latest.id)
+                        );
+                    }
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+        return Ok(());
+    }
+
     // Best-effort: create ~/.rs-agent (and subdirs) and seed a commented
     // example config on first run. Never fatal.
     let _ = Config::ensure_user_dir();
@@ -402,39 +436,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let store = SessionStore::new();
-
-    if cli.list_sessions {
-        match store.list_summaries() {
-            Ok(mut sessions) => {
-                if sessions.is_empty() {
-                    println!("No saved sessions.");
-                    println!("Tip: chat in the TUI, then quit — you'll see a resume command.");
-                } else {
-                    sessions.sort_by(|a, b| b.id.cmp(&a.id));
-                    println!("Saved sessions (newest first):");
-                    println!("  {:<22}  {:>4}  title", "ID (use with -r)", "msgs");
-                    for s in sessions.iter().take(30) {
-                        let short = SessionStore::short_id(&s.id);
-                        let title = s.title.as_deref().unwrap_or("(untitled)");
-                        println!(
-                            "  {:<22}  {:>4}  {} ({})",
-                            short, s.message_count, title, s.model
-                        );
-                    }
-                    if let Some(latest) = sessions.first() {
-                        println!();
-                        println!("Resume latest:  rs-agent -r latest");
-                        println!(
-                            "Resume this:    rs-agent -r {}",
-                            SessionStore::short_id(&latest.id)
-                        );
-                    }
-                }
-            }
-            Err(e) => eprintln!("Error listing sessions: {}", e),
-        }
-        return Ok(());
-    }
 
     let resume_session = if let Some(ref id) = cli.resume {
         match store.resolve(id).and_then(|resolved| store.load(&resolved)) {

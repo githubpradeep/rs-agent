@@ -376,6 +376,18 @@ impl App {
                 self.status = "compacted".to_string();
                 self.near_limit = false;
             }
+            AgentEvent::RevertResult { result } => match result {
+                Ok(n) => {
+                    self.status = format!("restored {n} file(s)");
+                    self.push_system(format!(
+                        "Reverted last turn snapshot ({n} file(s) restored)."
+                    ));
+                }
+                Err(e) => {
+                    self.status = "revert failed".into();
+                    self.push_system(format!("Revert failed: {e}"));
+                }
+            },
             AgentEvent::Status { message } => {
                 if message.contains("stream failed") || message.contains("recovering") {
                     if message.contains("stream failed") && message.contains("session ready") {
@@ -436,7 +448,6 @@ impl App {
                 self.agent_session_id = id.clone();
                 self.session_id = id;
                 self.session_title = title.filter(|t| !t.is_empty());
-                crate::tools::turn_snapshot::set_session(&self.session_id);
                 crate::agent::trajectory::set_session(&self.session_id);
                 if self.show_sessions_panel {
                     self.sessions_panel

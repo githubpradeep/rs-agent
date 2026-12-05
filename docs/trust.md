@@ -24,12 +24,15 @@ configured and to URLs the agent fetches.
 | Mode | Behavior |
 |------|----------|
 | Default TUI | Risky tools prompt: once / path-scoped / always-trust-this-project / deny. Edit prompts can show a diff. |
-| `--auto-mode` | Read-only tools auto-approve (`read`, `grep`, `ls`, `find`, `webfetch`, `websearch`). Writes and `bash` still prompt. |
+| `--auto-mode` (TUI) | Auto-approves `write`, `edit`, and read-only tools. `apply_patch`, `bash`, `repl`, and mutating MCP tools still prompt unless separately trusted. |
 | `-a` / `approve = true` (**YOLO**) | Every tool call runs without a prompt. |
 
 Dangerous-`bash` heuristics (`rm -rf /`, `mkfs`, curl-pipe-to-shell, …) raise a
 louder prompt in the TUI. They are **substring guards, not a sandbox**. YOLO
 skips the prompt.
+
+The one-shot `-p` runner does not display approval prompts. Use it only
+when you are comfortable with its tools running unattended.
 
 API keys live in the environment or `~/.rs-agent/secrets.toml`. Do not commit
 that file. Do not paste keys into chat.

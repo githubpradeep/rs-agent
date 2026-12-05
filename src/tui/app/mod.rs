@@ -119,7 +119,7 @@ pub(crate) enum AppCommand {
     Steer {
         text: String,
     },
-    Abort,
+    Revert,
     Compact,
     NewSession,
     ForkSession {
@@ -316,6 +316,34 @@ enum LspCmd {
     Stop,
 }
 
+/// Restores terminal state on normal exit, I/O errors, and unwinding.
+struct TerminalMode;
+
+impl TerminalMode {
+    fn enter(mouse_enabled: bool) -> io::Result<Self> {
+        terminal::enable_raw_mode()?;
+        let mode = Self;
+        crossterm::execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+        if mouse_enabled {
+            crossterm::execute!(io::stdout(), event::EnableMouseCapture)?;
+        }
+        Ok(mode)
+    }
+}
+
+impl Drop for TerminalMode {
+    fn drop(&mut self) {
+        let _ = terminal::disable_raw_mode();
+        let _ = crossterm::execute!(
+            io::stdout(),
+            LeaveAlternateScreen,
+            DisableBracketedPaste,
+            event::DisableMouseCapture,
+            crossterm::cursor::Show,
+        );
+    }
+}
+
 impl App {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -430,7 +458,6 @@ impl App {
             .as_ref()
             .map(|s| s.id.clone())
             .unwrap_or_else(SessionStore::generate_id);
-        crate::tools::turn_snapshot::set_session(&session_id);
         crate::agent::trajectory::set_session(&session_id);
         let created_at = resume
             .as_ref()
@@ -799,14 +826,10 @@ impl App {
     }
 
     pub fn run(&mut self) -> io::Result<()> {
-        terminal::enable_raw_mode()?;
+        let terminal_mode = TerminalMode::enter(self.mouse_enabled)?;
         let mut stdout = io::stdout();
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(&mut stdout))?;
-        crossterm::execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
-        if self.mouse_enabled {
-            crossterm::execute!(io::stdout(), crossterm::event::EnableMouseCapture)?;
-        }
 
         loop {
             terminal.draw(|f| self.render(f))?;
@@ -876,13 +899,10 @@ impl App {
         }
 
         for rt in self.runtimes.values() {
+            rt.abort_flag.abort();
             let _ = rt.command_tx.send(AppCommand::Exit);
         }
-        terminal::disable_raw_mode()?;
-        crossterm::execute!(io::stdout(), LeaveAlternateScreen, DisableBracketedPaste)?;
-        if self.mouse_enabled {
-            crossterm::execute!(io::stdout(), crossterm::event::DisableMouseCapture)?;
-        }
+        drop(terminal_mode);
         // Alternate screen is gone — print a durable resume hint.
         let short = SessionStore::short_id(&self.session_id);
         let title = self.session_title.as_deref().unwrap_or("untitled");

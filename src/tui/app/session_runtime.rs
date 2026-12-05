@@ -234,6 +234,7 @@ pub fn spawn_session_runtime(cfg: SessionRuntimeConfig) -> SessionRuntime {
             }
 
             let store = SessionStore::new();
+            let mut snapshots = crate::tools::turn_snapshot::Snapshots::default();
             let mut session_id_local = session_id_for_thread.clone();
             let mut created_at_local = created_at_for_thread.clone();
             let mut title_local = title_for_thread.clone();
@@ -249,8 +250,9 @@ pub fn spawn_session_runtime(cfg: SessionRuntimeConfig) -> SessionRuntime {
                             agent_loop.state_mut().add_message(msg);
                         }
                     }
-                    AppCommand::Abort => {
-                        abort_for_thread.abort();
+                    AppCommand::Revert => {
+                        let result = snapshots.restore_last_turn();
+                        let _ = event_tx.send((0, AgentEvent::RevertResult { result }));
                     }
                     AppCommand::Steer { text } => {
                         steer_for_thread.push(text);
@@ -262,6 +264,7 @@ pub fn spawn_session_runtime(cfg: SessionRuntimeConfig) -> SessionRuntime {
                         ));
                     }
                     AppCommand::Compact => {
+                        abort_for_thread.clear();
                         let _ = agent_loop
                             .compact_now(&mut |event: AgentEvent| {
                                 let _ = event_tx.send((0, event));
@@ -277,6 +280,7 @@ pub fn spawn_session_runtime(cfg: SessionRuntimeConfig) -> SessionRuntime {
                         steer_for_thread.clear();
                         crate::tools::todowrite::clear();
                         session_id_local = SessionStore::generate_id();
+                        snapshots = Default::default();
                         created_at_local =
                             chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
                         title_local = None;
@@ -338,6 +342,7 @@ pub fn spawn_session_runtime(cfg: SessionRuntimeConfig) -> SessionRuntime {
                         match store.fork_at(&session_id_local, at, label) {
                             Ok(forked) => {
                                 session_id_local = forked.id.clone();
+                                snapshots = Default::default();
                                 created_at_local = forked.created_at.clone();
                                 title_local = forked.title.clone();
                                 parent_id_local = forked.parent_id.clone();
@@ -557,6 +562,9 @@ pub fn spawn_session_runtime(cfg: SessionRuntimeConfig) -> SessionRuntime {
                         abort_for_thread.clear();
                         steer_for_thread.clear();
                         agent_loop.clear_messages();
+                        if session_id_local != data.id {
+                            snapshots = Default::default();
+                        }
                         session_id_local = data.id.clone();
                         created_at_local = data.created_at.clone();
                         title_local = data.title.clone();
@@ -683,16 +691,16 @@ pub fn spawn_session_runtime(cfg: SessionRuntimeConfig) -> SessionRuntime {
                         ));
                     }
                     AppCommand::Submit { text } => {
+                        snapshots.begin_turn();
                         const MAX_WALL_RETRIES: u32 = 3;
                         let mut prompt = text;
                         let mut wall_attempt = 0u32;
                         loop {
-                            abort_for_thread.clear();
                             let result = tokio::time::timeout(
                                 timeout,
-                                agent_loop.run(&prompt, &mut |event: AgentEvent| {
+                                snapshots.scope(agent_loop.run_with_current_abort(&prompt, &mut |event: AgentEvent| {
                                     let _ = event_tx.send((0, event));
-                                }),
+                                })),
                             )
                             .await;
                             match result {
@@ -722,7 +730,10 @@ pub fn spawn_session_runtime(cfg: SessionRuntimeConfig) -> SessionRuntime {
                                                 ),
                                             },
                                         ));
-                                        tokio::time::sleep(delay).await;
+                                        if abort_for_thread.until_aborted(tokio::time::sleep(delay)).await.is_err() {
+                                            let _ = event_tx.send((0, AgentEvent::Aborted));
+                                            break;
+                                        }
                                         prompt = "continue".to_string();
                                         continue;
                                     }
@@ -735,7 +746,6 @@ pub fn spawn_session_runtime(cfg: SessionRuntimeConfig) -> SessionRuntime {
                                     break;
                                 }
                                 Err(_) => {
-                                    abort_for_thread.abort();
                                     let _ = agent_loop.state_mut().settle_dangling_tools();
                                     let _ = agent_loop.state_mut().repair_tool_pairing();
                                     wall_attempt += 1;
@@ -750,7 +760,10 @@ pub fn spawn_session_runtime(cfg: SessionRuntimeConfig) -> SessionRuntime {
                                                 ),
                                             },
                                         ));
-                                        tokio::time::sleep(delay).await;
+                                        if abort_for_thread.until_aborted(tokio::time::sleep(delay)).await.is_err() {
+                                            let _ = event_tx.send((0, AgentEvent::Aborted));
+                                            break;
+                                        }
                                         prompt = "continue".to_string();
                                         continue;
                                     }

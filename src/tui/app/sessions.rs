@@ -70,7 +70,6 @@ impl App {
         self.near_limit = false;
         self.queued_steers = 0;
         self.provider_auto_continues = 0;
-        crate::tools::turn_snapshot::set_session(&self.session_id);
         crate::agent::trajectory::set_session(&self.session_id);
         if self.show_sessions_panel {
             self.sessions_panel
@@ -116,7 +115,6 @@ impl App {
         self.session_id = id.to_string();
         self.agent_session_id = id.to_string();
         self.refresh_bg_running();
-        crate::tools::turn_snapshot::set_session(&self.session_id);
         crate::agent::trajectory::set_session(&self.session_id);
     }
 

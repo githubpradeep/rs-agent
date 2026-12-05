@@ -62,8 +62,8 @@ pub struct Cli {
     #[arg(long, default_value_t = 99999)]
     pub max_iterations: usize,
 
-    /// Auto-approve read-only tools and file edits (write/edit); still prompt for
-    /// bash/repl and non-readonly MCP tools. Distinct from `-a`/`--approve` (full YOLO).
+    /// In the TUI, auto-approve read-only tools, write, and edit.
+    /// apply_patch, bash, repl, and mutating MCP tools still prompt unless trusted.
     #[arg(long, default_value = "false")]
     pub auto_mode: bool,
 

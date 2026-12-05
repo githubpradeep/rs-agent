@@ -1,231 +1,228 @@
-//! Content-hash turn snapshots for revert after agent mutations.
+//! In-memory undo history for the file tools in one agent session.
 
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
+use std::future::Future;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
 
 const MAX_TURNS: usize = 20;
+type Hash = [u8; 32];
 
-#[derive(Debug, Clone)]
-pub struct TrackedFile {
-    pub path: PathBuf,
-    pub content_hash: String,
-    pub existed: bool,
-    pub prior_bytes: Option<Vec<u8>>,
-}
-
-#[derive(Debug, Default)]
-pub struct TurnSnapshot {
-    pub id: String,
-    pub files: HashMap<String, TrackedFile>,
-}
+#[derive(Clone, Default)]
+pub(crate) struct Snapshots(Arc<Mutex<History>>);
 
 #[derive(Default)]
-struct StoreInner {
-    session_id: String,
-    current: Option<TurnSnapshot>,
-    history: Vec<TurnSnapshot>,
+struct History {
+    current: Turn,
+    previous: VecDeque<Turn>,
 }
 
-static STORE: Mutex<StoreInner> = Mutex::new(StoreInner {
-    session_id: String::new(),
-    current: None,
-    history: Vec::new(),
-});
+type Turn = BTreeMap<PathBuf, Change>;
 
-fn snapshots_root() -> PathBuf {
-    let home = directories::UserDirs::new()
-        .map(|u| u.home_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".rs-agent").join("snapshots")
+struct Change {
+    before: Option<Vec<u8>>,
+    after: Hash,
+    conflict: bool,
 }
 
-fn content_hash(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())[..16].to_string()
+tokio::task_local! {
+    pub(crate) static ACTIVE: Snapshots;
 }
 
-fn new_turn_id() -> String {
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    format!("turn_{ms}")
+fn hash(bytes: &[u8]) -> Hash {
+    Sha256::digest(bytes).into()
 }
 
-/// Bind snapshots to a session id (creates dirs lazily).
-pub fn set_session(session_id: &str) {
-    if let Ok(mut g) = STORE.lock() {
-        g.session_id = session_id.to_string();
+fn read_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => fs::read(path).map(Some),
+        Ok(_) => return Err(format!("not a regular file: {}", path.display())),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => Err(e),
     }
+    .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Begin a new turn (call at start of each agent user turn).
-pub fn begin_turn() {
-    if let Ok(mut g) = STORE.lock() {
-        if let Some(prev) = g.current.take() {
-            if !prev.files.is_empty() {
-                g.history.push(prev);
-                while g.history.len() > MAX_TURNS {
-                    if let Some(old) = g.history.first() {
-                        let _ = remove_turn_dir(&g.session_id, &old.id);
-                    }
-                    g.history.remove(0);
-                }
+impl Snapshots {
+    pub(crate) fn begin_turn(&self) {
+        let mut history = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !history.current.is_empty() {
+            let current = std::mem::take(&mut history.current);
+            history.previous.push_back(current);
+            if history.previous.len() >= MAX_TURNS {
+                history.previous.pop_front();
             }
         }
-        g.current = Some(TurnSnapshot {
-            id: new_turn_id(),
-            files: HashMap::new(),
-        });
-    }
-}
-
-fn turn_dir(session_id: &str, turn_id: &str) -> PathBuf {
-    snapshots_root().join(session_id).join(turn_id)
-}
-
-fn remove_turn_dir(session_id: &str, turn_id: &str) -> std::io::Result<()> {
-    let dir = turn_dir(session_id, turn_id);
-    if dir.exists() {
-        fs::remove_dir_all(dir)?;
-    }
-    Ok(())
-}
-
-/// Record prior file contents before mutation (idempotent per path per turn).
-pub fn track(path: &str) -> Result<(), String> {
-    let p = Path::new(path);
-    let abs = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        std::env::current_dir().map_err(|e| e.to_string())?.join(p)
-    };
-    let key = abs.to_string_lossy().to_string();
-
-    let mut g = STORE.lock().map_err(|e| e.to_string())?;
-    if g.current.is_none() {
-        g.current = Some(TurnSnapshot {
-            id: new_turn_id(),
-            files: HashMap::new(),
-        });
-    }
-    let session = g.session_id.clone();
-    let turn = g.current.as_ref().unwrap().id.clone();
-    if g.current.as_ref().unwrap().files.contains_key(&key) {
-        return Ok(());
     }
 
-    let (existed, prior_bytes, hash) = if abs.exists() {
-        let bytes = fs::read(&abs).map_err(|e| e.to_string())?;
-        let hash = content_hash(&bytes);
-        (true, Some(bytes), hash)
-    } else {
-        (false, None, "missing".into())
-    };
-
-    // Persist prior bytes to disk for durability across process if needed.
-    let dir = turn_dir(&session, &turn);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let safe_name = key.replace(['/', '\\'], "_");
-    if let Some(ref bytes) = prior_bytes {
-        fs::write(dir.join(format!("{safe_name}.bin")), bytes).map_err(|e| e.to_string())?;
+    pub(crate) async fn scope<F: Future>(&self, future: F) -> F::Output {
+        ACTIVE.scope(self.clone(), future).await
     }
-    fs::write(
-        dir.join(format!("{safe_name}.meta")),
-        format!("path={key}\nexisted={existed}\nhash={hash}\n"),
-    )
-    .map_err(|e| e.to_string())?;
 
-    g.current.as_mut().unwrap().files.insert(
-        key.clone(),
-        TrackedFile {
-            path: abs,
-            content_hash: hash,
-            existed,
-            prior_bytes,
-        },
-    );
-    Ok(())
-}
+    fn record(&self, path: PathBuf, before: Option<Vec<u8>>, after: Hash) {
+        let mut history = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        history
+            .current
+            .entry(path)
+            .and_modify(|change| {
+                change.conflict |= before.as_deref().map(hash) != Some(change.after);
+                change.after = after;
+            })
+            .or_insert(Change {
+                before,
+                after,
+                conflict: false,
+            });
+    }
 
-/// Restore the last completed or current turn's tracked files.
-pub fn restore_last_turn() -> Result<usize, String> {
-    let mut g = STORE.lock().map_err(|e| e.to_string())?;
-    let snap = if let Some(cur) = g.current.take() {
-        if cur.files.is_empty() {
-            g.history.pop()
+    pub(crate) fn restore_last_turn(&self) -> Result<usize, String> {
+        let mut history = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let turn = if !history.current.is_empty() {
+            &mut history.current
         } else {
-            Some(cur)
+            history
+                .previous
+                .back_mut()
+                .filter(|turn| !turn.is_empty())
+                .ok_or("No turn snapshot to restore in this session.")?
+        };
+        // Hold all in-process mutation locks during preflight and restore. Never
+        // block on a tool that might itself need to record a snapshot.
+        let mut locks = Vec::with_capacity(turn.len());
+        for (path, change) in turn.iter() {
+            locks.push(crate::tools::mutation_queue::try_file_lock(path)?);
+            check_unchanged(path, change)?;
         }
-    } else {
-        g.history.pop()
-    };
-    let Some(snap) = snap else {
-        return Err("No turn snapshot to restore.".into());
-    };
-    let mut n = 0usize;
-    for (_k, tracked) in snap.files {
-        if tracked.existed {
-            if let Some(bytes) = tracked.prior_bytes {
-                if let Some(parent) = tracked.path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                fs::write(&tracked.path, bytes).map_err(|e| e.to_string())?;
-                n += 1;
-            }
-        } else if tracked.path.exists() {
-            fs::remove_file(&tracked.path).map_err(|e| e.to_string())?;
-            n += 1;
+
+        let mut restored = 0;
+        let paths: Vec<_> = turn.keys().cloned().collect();
+        for path in paths {
+            let change = &turn[&path];
+            check_unchanged(&path, change)?;
+            let result = match &change.before {
+                Some(bytes) => replace_file(&path, bytes),
+                None => fs::remove_file(&path),
+            };
+            result.map_err(|e| format!("{}: {e} ({restored} file(s) restored)", path.display()))?;
+            turn.remove(&path);
+            restored += 1;
         }
+        if history.current.is_empty() && history.previous.back().is_some_and(Turn::is_empty) {
+            history.previous.pop_back();
+        }
+        Ok(restored)
     }
-    let _ = remove_turn_dir(&g.session_id, &snap.id);
-    Ok(n)
 }
 
-/// Summary of files tracked in the current turn.
-pub fn current_tracked_summary() -> String {
-    let Ok(g) = STORE.lock() else {
-        return String::new();
-    };
-    let Some(cur) = &g.current else {
-        return String::new();
-    };
-    if cur.files.is_empty() {
-        return String::new();
+fn check_unchanged(path: &Path, change: &Change) -> Result<(), String> {
+    if change.conflict || read_file(path)?.as_deref().map(hash) != Some(change.after) {
+        return Err(format!(
+            "Not overwriting a file changed outside this turn: {}",
+            path.display()
+        ));
     }
-    let paths: Vec<_> = cur
-        .files
-        .values()
-        .map(|t| t.path.display().to_string())
-        .collect();
-    format!(
-        "snapshot: tracked {} file(s) this turn ({})",
-        paths.len(),
-        paths.join(", ")
-    )
+    Ok(())
+}
+
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    if let Ok(meta) = fs::metadata(path) {
+        temp.as_file().set_permissions(meta.permissions())?;
+    }
+    temp.write_all(bytes)?;
+    temp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Replace a file and record the exact before/after bytes of a successful tool
+/// write. Callers hold the file mutation lock. No await between these steps.
+pub(crate) fn write_file(path: &str, bytes: &[u8], expected: Option<&[u8]>) -> Result<(), String> {
+    let path = Path::new(path);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let path = parent
+        .canonicalize()
+        .map_err(|e| e.to_string())?
+        .join(path.file_name().ok_or("Expected a file name")?);
+    let before = read_file(&path)?;
+    if expected.is_some_and(|expected| before.as_deref() != Some(expected)) {
+        return Err(format!(
+            "{} changed while preparing the edit; re-read it first.",
+            path.display()
+        ));
+    }
+    replace_file(&path, bytes).map_err(|e| e.to_string())?;
+    let _ = ACTIVE.try_with(|active| active.record(path, before, hash(bytes)));
+    Ok(())
+}
+
+pub(crate) fn current_tracked_summary() -> String {
+    ACTIVE
+        .try_with(|active| {
+            let history = active.0.lock().unwrap_or_else(|e| e.into_inner());
+            if history.current.is_empty() {
+                return String::new();
+            }
+            format!(
+                "snapshot: tracked {} file(s) this turn",
+                history.current.len()
+            )
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::tempdir;
 
-    #[test]
-    fn track_and_restore() {
-        let dir = tempdir().unwrap();
-        let file = dir.path().join("a.txt");
-        fs::write(&file, b"v1").unwrap();
-        set_session("test-sess");
-        begin_turn();
-        track(file.to_str().unwrap()).unwrap();
-        fs::write(&file, b"v2").unwrap();
-        let n = restore_last_turn().unwrap();
-        assert_eq!(n, 1);
-        assert_eq!(fs::read_to_string(&file).unwrap(), "v1");
+    #[tokio::test]
+    async fn revert_is_session_local_and_preserves_later_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes");
+        let name = path.to_str().unwrap();
+        let a = Snapshots::default();
+        let b = Snapshots::default();
+        fs::write(&path, b"original").unwrap();
+        a.scope(async { write_file(name, b"a", None).unwrap() })
+            .await;
+        assert!(b.restore_last_turn().is_err());
+        b.scope(async { write_file(name, b"b", None).unwrap() })
+            .await;
+        assert!(a.restore_last_turn().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"b");
+        assert_eq!(b.restore_last_turn().unwrap(), 1);
+        fs::write(&path, b"user").unwrap();
+        assert!(a.restore_last_turn().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"user");
+    }
+
+    #[tokio::test]
+    async fn revert_restores_first_version_and_removes_new_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing");
+        let new = dir.path().join("new");
+        let session = Snapshots::default();
+        fs::write(&existing, b"original").unwrap();
+        session
+            .scope(async {
+                write_file(existing.to_str().unwrap(), b"first", Some(b"original")).unwrap();
+                write_file(existing.to_str().unwrap(), b"second", Some(b"first")).unwrap();
+                write_file(new.to_str().unwrap(), b"new", None).unwrap();
+            })
+            .await;
+        session.begin_turn();
+        assert_eq!(session.restore_last_turn().unwrap(), 2);
+        assert_eq!(fs::read(existing).unwrap(), b"original");
+        assert!(!new.exists());
+        assert!(session.restore_last_turn().is_err());
     }
 }

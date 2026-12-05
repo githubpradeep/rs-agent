@@ -265,7 +265,7 @@ Typed in insert mode, run on `Enter`.
 | `/sessions list` | Text dump of saved sessions |
 | `/export [md\|json\|html]` | Export the current session transcript (markdown default; json/html for sharing) |
 | `/lsp [start\|stop\|status]` | rust-analyzer diagnostics integration |
-| `/revert` | Restore files changed in the last turn (turn snapshot) |
+| `/revert` | Undo the latest tracked `write`, `edit`, and `apply_patch` changes in this running session. Refuses to overwrite files changed outside the turn. Does not undo shell or REPL side effects. |
 | `/trust list\|reset` | Manage the per-project trust store |
 | `/rename <title>` | Rename the current session |
 | `/history [query\|n]` | Browse/search/recall input history |

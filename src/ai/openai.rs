@@ -544,92 +544,80 @@ fn get_arguments(value: &serde_json::Value) -> Option<String> {
     }
 }
 
-fn parse_openai_stream_line(line: &str) -> Option<StreamDelta> {
-    let line = line.trim();
-    if line.is_empty() || !line.starts_with("data: ") {
-        return None;
-    }
-
-    let data = line.strip_prefix("data: ")?;
+fn parse_openai_stream_line(line: &str) -> Vec<StreamDelta> {
+    let Some(data) = line.trim().strip_prefix("data: ") else {
+        return Vec::new();
+    };
     if data == "[DONE]" {
-        return None;
+        return Vec::new();
     }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
+        return Vec::new();
+    };
+    let Some(choice) = value["choices"]
+        .as_array()
+        .and_then(|choices| choices.first())
+    else {
+        return Vec::new();
+    };
 
-    let value: serde_json::Value = serde_json::from_str(data).ok()?;
-    let choices = value["choices"].as_array()?;
-    let choice = choices.first()?;
-
-    if choice["finish_reason"]
-        .as_str()
-        .is_some_and(|r| !r.is_empty())
-    {
-        let reason = match choice["finish_reason"].as_str() {
-            Some("stop") => Some(StopReason::EndTurn),
-            Some("tool_calls") => Some(StopReason::ToolUse),
-            Some("length") => Some(StopReason::MaxTokens),
-            Some(r) => Some(StopReason::Other(r.to_string())),
-            _ => None,
-        };
-        return Some(StreamDelta {
-            content_index: 0,
-            r#type: DeltaType::Stop {
-                stop_reason: reason,
-            },
-        });
-    }
-
+    let mut deltas = Vec::new();
     let delta = &choice["delta"];
-
-    if let Some(tool_calls) = delta["tool_calls"].as_array() {
-        if let Some(tc) = tool_calls.first() {
-            let index = tc["index"].as_u64().unwrap_or(0) as u32;
-            if tc["id"].as_str().is_some() {
-                return Some(StreamDelta {
-                    content_index: index,
-                    r#type: DeltaType::ToolCallStart {
-                        id: tc["id"].as_str().unwrap_or("").to_string(),
-                        name: tc["function"]["name"].as_str().unwrap_or("").to_string(),
-                        input: get_arguments(&tc["function"]["arguments"]).unwrap_or_default(),
-                    },
-                });
-            }
-            if let Some(args) = get_arguments(&tc["function"]["arguments"]) {
-                if !args.is_empty() {
-                    return Some(StreamDelta {
-                        content_index: index,
-                        r#type: DeltaType::ToolCallDelta { input: args },
-                    });
-                }
-            }
-        }
-    }
-
-    let reasoning = delta["reasoning_content"]
+    let mut push = |content_index, r#type| {
+        deltas.push(StreamDelta {
+            content_index,
+            r#type,
+        })
+    };
+    if let Some(thinking) = delta["reasoning_content"]
         .as_str()
-        .or_else(|| delta["reasoning"].as_str());
-    if let Some(thinking) = reasoning {
-        if !thinking.is_empty() {
-            return Some(StreamDelta {
-                content_index: 0,
-                r#type: DeltaType::Thinking {
-                    thinking: thinking.to_string(),
-                },
-            });
+        .or_else(|| delta["reasoning"].as_str())
+        .filter(|text| !text.is_empty())
+    {
+        push(
+            0,
+            DeltaType::Thinking {
+                thinking: thinking.into(),
+            },
+        );
+    }
+    if let Some(text) = delta["content"].as_str().filter(|text| !text.is_empty()) {
+        push(0, DeltaType::Text { text: text.into() });
+    }
+    if let Some(tool_calls) = delta["tool_calls"].as_array() {
+        for tc in tool_calls {
+            let index = tc["index"].as_u64().unwrap_or(0) as u32;
+            let function = &tc["function"];
+            let input = get_arguments(&function["arguments"]);
+            if let Some(id) = tc["id"].as_str().filter(|id| !id.is_empty()) {
+                push(
+                    index,
+                    DeltaType::ToolCallStart {
+                        id: id.into(),
+                        name: function["name"].as_str().unwrap_or("").into(),
+                        input: input.unwrap_or_default(),
+                    },
+                );
+            } else if let Some(input) = input {
+                push(index, DeltaType::ToolCallDelta { input });
+            }
         }
     }
-
-    if let Some(text) = delta["content"].as_str() {
-        if !text.is_empty() {
-            return Some(StreamDelta {
-                content_index: 0,
-                r#type: DeltaType::Text {
-                    text: text.to_string(),
-                },
-            });
-        }
+    if let Some(reason) = choice["finish_reason"].as_str().filter(|r| !r.is_empty()) {
+        let stop_reason = match reason {
+            "stop" => StopReason::EndTurn,
+            "tool_calls" => StopReason::ToolUse,
+            "length" => StopReason::MaxTokens,
+            r => StopReason::Other(r.into()),
+        };
+        push(
+            0,
+            DeltaType::Stop {
+                stop_reason: Some(stop_reason),
+            },
+        );
     }
-
-    None
+    deltas
 }
 
 #[cfg(test)]

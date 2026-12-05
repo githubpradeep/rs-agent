@@ -60,6 +60,17 @@ impl AbortFlag {
             notified.await;
         }
     }
+
+    pub(crate) async fn until_aborted<F: std::future::Future>(
+        &self,
+        work: F,
+    ) -> Result<F::Output, String> {
+        tokio::select! {
+            biased;
+            _ = self.wait() => Err("aborted".into()),
+            output = work => Ok(output),
+        }
+    }
 }
 
 /// Queue of user steer messages injected between agent turns while running.

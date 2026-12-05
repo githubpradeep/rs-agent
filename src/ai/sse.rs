@@ -6,21 +6,26 @@
 
 use crate::ai::types::{ProviderError, StreamDelta};
 use futures::StreamExt;
+use std::collections::VecDeque;
 
 /// Map a reqwest byte stream into parsed SSE deltas, preserving incomplete lines
 /// across chunk boundaries.
-pub(crate) fn sse_delta_stream<S, B, F>(
+pub(crate) fn sse_delta_stream<S, B, F, I>(
     byte_stream: S,
     parse_line: F,
 ) -> impl futures::Stream<Item = Result<StreamDelta, ProviderError>>
 where
     S: futures::Stream<Item = Result<B, reqwest::Error>> + Unpin,
     B: AsRef<[u8]>,
-    F: Fn(&str) -> Option<StreamDelta> + Unpin,
+    F: Fn(&str) -> I + Unpin,
+    I: IntoIterator<Item = StreamDelta>,
 {
     struct State<S, F> {
         stream: S,
-        buf: String,
+        buf: Vec<u8>,
+        consumed: usize,
+        scanned: usize,
+        ready: VecDeque<StreamDelta>,
         parse_line: F,
         done: bool,
     }
@@ -28,32 +33,41 @@ where
     futures::stream::unfold(
         State {
             stream: byte_stream,
-            buf: String::new(),
+            buf: Vec::new(),
+            consumed: 0,
+            scanned: 0,
+            ready: VecDeque::new(),
             parse_line,
             done: false,
         },
         |mut state| async move {
-            if state.done {
-                return None;
-            }
             loop {
-                if let Some(pos) = state.buf.find('\n') {
-                    let mut line: String = state.buf.drain(..=pos).collect();
-                    if line.ends_with('\n') {
-                        line.pop();
-                    }
-                    if line.ends_with('\r') {
-                        line.pop();
-                    }
-                    if let Some(delta) = (state.parse_line)(&line) {
-                        return Some((Ok(delta), state));
-                    }
+                if let Some(delta) = state.ready.pop_front() {
+                    return Some((Ok(delta), state));
+                }
+                if state.done {
+                    return None;
+                }
+                if let Some(relative) = state.buf[state.scanned..].iter().position(|b| *b == b'\n')
+                {
+                    let end = state.scanned + relative + 1;
+                    let line = String::from_utf8_lossy(&state.buf[state.consumed..end]);
+                    state
+                        .ready
+                        .extend((state.parse_line)(line.trim_end_matches(['\r', '\n'])));
+                    state.consumed = end;
+                    state.scanned = end;
                     continue;
                 }
 
+                if state.consumed > 0 {
+                    state.buf.drain(..state.consumed);
+                    state.consumed = 0;
+                }
+                state.scanned = state.buf.len();
                 match state.stream.next().await {
                     Some(Ok(bytes)) => {
-                        state.buf.push_str(&String::from_utf8_lossy(bytes.as_ref()));
+                        state.buf.extend_from_slice(bytes.as_ref());
                     }
                     Some(Err(e)) => {
                         state.done = true;
@@ -62,13 +76,11 @@ where
                     None => {
                         state.done = true;
                         let rest = std::mem::take(&mut state.buf);
+                        let rest = String::from_utf8_lossy(&rest);
                         let rest = rest.trim();
                         if !rest.is_empty() {
-                            if let Some(delta) = (state.parse_line)(rest) {
-                                return Some((Ok(delta), state));
-                            }
+                            state.ready.extend((state.parse_line)(rest));
                         }
-                        return None;
                     }
                 }
             }
@@ -116,6 +128,29 @@ mod tests {
         match &out[1].r#type {
             DeltaType::Text { text } => assert_eq!(text, "llo"),
             _ => panic!("expected text"),
+        }
+    }
+
+    #[tokio::test]
+    async fn preserves_all_utf8_split_boundaries() {
+        let text = "café ☕ 🚀";
+        let line = format!("data: {text}\r\n");
+        for split in 0..=line.len() {
+            let (a, b) = line.as_bytes().split_at(split);
+            let chunks: Vec<Result<_, reqwest::Error>> = vec![Ok(a), Ok(b)];
+            let stream = sse_delta_stream(futures::stream::iter(chunks), |line| {
+                Some(StreamDelta {
+                    content_index: 0,
+                    r#type: DeltaType::Text {
+                        text: line.strip_prefix("data: ")?.into(),
+                    },
+                })
+            });
+            let deltas = stream.collect::<Vec<_>>().await;
+            assert_eq!(deltas.len(), 1, "split at byte {split}");
+            assert!(
+                matches!(&deltas[0], Ok(StreamDelta { r#type: DeltaType::Text { text: got }, .. }) if got == text)
+            );
         }
     }
 }

@@ -108,7 +108,7 @@ Layered config: `~/.rs-agent/config.toml` (user) plus `.rs-agent/settings.toml` 
 # ~/.rs-agent/config.toml
 provider = "openrouter"
 model = "anthropic/claude-sonnet-4.5"
-approve = true          # YOLO — see docs/trust.md
+approve = false         # true skips permission prompts — see docs/trust.md
 auto_mode = false
 rlm_depth = 2
 rlm_escalate_chars = 10000   # auto Deep Context escalate on huge reads
@@ -229,7 +229,7 @@ Full keymap: [`docs/keymap.md`](docs/keymap.md).
 | `--mode` | `-p` output: `text` (default) or `json` |
 | `-p, --prompt` | One-shot prompt (non-interactive) |
 | `-a, --approve` | **YOLO.** Skip permission prompts. See [`docs/trust.md`](docs/trust.md). |
-| `--auto-mode` | Auto-approve reads + file edits; still prompt for bash/repl |
+| `--auto-mode` | In the TUI, auto-approve reads, `write`, and `edit`; still prompt for `apply_patch`, `bash`, and `repl` unless separately trusted |
 | `-r, --resume <id>` | Resume a saved session |
 | `--list-sessions` | List saved sessions and exit |
 | `--list-models` | List models for the provider and exit |

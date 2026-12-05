@@ -6,37 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-static QUEUES: once_cell_queues::Lazy<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
-    once_cell_queues::Lazy::new(|| Mutex::new(HashMap::new()));
+static QUEUES: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+    std::sync::LazyLock::new(Default::default);
 
-/// Minimal once_cell-like lazy without extra dependency.
-mod once_cell_queues {
-    use std::sync::OnceLock;
-    pub struct Lazy<T> {
-        cell: OnceLock<T>,
-        init: fn() -> T,
-    }
-    impl<T> Lazy<T> {
-        pub const fn new(init: fn() -> T) -> Self {
-            Self {
-                cell: OnceLock::new(),
-                init,
-            }
-        }
-        pub fn get(&self) -> &T {
-            self.cell.get_or_init(self.init)
-        }
-    }
-    impl<T> std::ops::Deref for Lazy<T> {
-        type Target = T;
-        fn deref(&self) -> &T {
-            self.get()
-        }
-    }
-}
-
-fn queue_key(file_path: &str) -> String {
-    let p = Path::new(file_path);
+fn queue_key(p: &Path) -> PathBuf {
     let abs = if p.is_absolute() {
         p.to_path_buf()
     } else {
@@ -44,21 +17,30 @@ fn queue_key(file_path: &str) -> String {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(p)
     };
-    abs.canonicalize()
-        .unwrap_or(abs)
-        .to_string_lossy()
-        .to_string()
+    // Resolve existing ancestors so aliases agree even before a new file or
+    // its parent directories exist. Do not follow a final symlink.
+    if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
+        for ancestor in parent.ancestors() {
+            if let Ok(resolved) = ancestor.canonicalize() {
+                return resolved
+                    .join(parent.strip_prefix(ancestor).unwrap_or(parent))
+                    .join(name);
+            }
+        }
+    }
+    abs
 }
 
-async fn lock_path(file_path: &str) -> OwnedMutexGuard<()> {
-    let key = queue_key(file_path);
-    let arc = {
-        let mut map = QUEUES.lock().await;
-        map.entry(key)
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
-    };
-    arc.lock_owned().await
+fn file_lock(path: &Path) -> Arc<Mutex<()>> {
+    let key = queue_key(path);
+    let mut map = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(key).or_default().clone()
+}
+
+pub(crate) fn try_file_lock(path: &Path) -> Result<OwnedMutexGuard<()>, String> {
+    file_lock(path)
+        .try_lock_owned()
+        .map_err(|_| format!("{} is being edited; try again later.", path.display()))
 }
 
 /// Run `f` while holding the per-file mutation lock.
@@ -67,7 +49,7 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = T>,
 {
-    let _guard = lock_path(file_path).await;
+    let _guard = file_lock(Path::new(file_path)).lock_owned().await;
     f().await
 }
 

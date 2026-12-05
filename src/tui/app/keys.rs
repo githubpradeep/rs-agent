@@ -8,7 +8,6 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.abort_flag.abort();
-                let _ = self.command_tx.send(AppCommand::Abort);
                 self.status = "aborting...".to_string();
             }
             KeyCode::Tab => {
@@ -293,7 +292,6 @@ impl App {
             // behavior; without this, Normal/Insert Esc does nothing mid-turn).
             KeyCode::Esc if self.agent_turn_active => {
                 self.abort_flag.abort();
-                let _ = self.command_tx.send(AppCommand::Abort);
                 self.status = "aborting...".to_string();
             }
             // PageUp/PageDown scroll the console whenever it is visible.
@@ -429,7 +427,6 @@ impl App {
             KeyCode::Esc => {
                 if self.agent_turn_active {
                     self.abort_flag.abort();
-                    let _ = self.command_tx.send(AppCommand::Abort);
                     self.status = "aborting...".to_string();
                 } else {
                     self.picker_active = false;

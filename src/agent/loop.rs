@@ -67,6 +67,9 @@ pub enum AgentEvent {
     Status {
         message: String,
     },
+    RevertResult {
+        result: Result<usize, String>,
+    },
     Done,
     Aborted,
     ContextWarning {
@@ -261,6 +264,7 @@ async fn run_verify_command(cmd: &str) -> Result<(bool, String), String> {
         tokio::process::Command::new("sh")
             .arg("-c")
             .arg(cmd)
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -502,7 +506,7 @@ impl AgentLoop {
 
     /// Cheap deterministic checks before the agent may stop. Returns the
     /// reasons to block the stop, or `None` when evidence says it may stop.
-    async fn deterministic_exit_blockers(&mut self) -> Option<String> {
+    async fn deterministic_exit_blockers(&mut self) -> Result<Option<String>, String> {
         let mut reasons: Vec<String> = Vec::new();
         let todos = crate::tools::todowrite::snapshot();
         if let Some(reason) = todo_exit_blocker(&todos) {
@@ -511,7 +515,7 @@ impl AgentLoop {
         if let Some(cmd) = self.verify_cmd.clone() {
             let cmd = cmd.trim().to_string();
             if !cmd.is_empty() {
-                match run_verify_command(&cmd).await {
+                match self.abort.until_aborted(run_verify_command(&cmd)).await? {
                     Ok((true, _)) => {}
                     Ok((false, tail)) => reasons.push(format!(
                         "verify command `{cmd}` failed: {tail}\n\
@@ -524,9 +528,9 @@ impl AgentLoop {
             }
         }
         if reasons.is_empty() {
-            None
+            Ok(None)
         } else {
-            Some(reasons.join("; "))
+            Ok(Some(reasons.join("; ")))
         }
     }
 
@@ -788,7 +792,11 @@ impl AgentLoop {
             stream: false,
             thinking: None,
         };
-        match self.provider.chat(&api_key, request).await {
+        match self
+            .abort
+            .until_aborted(self.provider.chat(&api_key, request))
+            .await?
+        {
             Ok(msg) => {
                 let text: String = msg
                     .content
@@ -964,7 +972,7 @@ impl AgentLoop {
         }
     }
 
-    /// Settle tools, restore files, inject recover nudge.
+    /// Settle tool history and inject a recovery nudge. Keep completed edits.
     /// Returns `true` if the outer loop should `continue` (retry the turn).
     async fn recover_from_stream_failure(
         &mut self,
@@ -974,19 +982,13 @@ impl AgentLoop {
         const MAX_STREAM_RECOVERIES: u8 = 3;
 
         let _ = self.state.settle_dangling_tools();
-        let restored = crate::tools::turn_snapshot::restore_last_turn().unwrap_or(0);
 
         self.stream_recoveries = self.stream_recoveries.saturating_add(1);
         let n = self.stream_recoveries;
 
         callback(AgentEvent::Status {
             message: format!(
-                "stream failed — settled tools{}; recover {n}/{MAX_STREAM_RECOVERIES} ({err})",
-                if restored > 0 {
-                    format!(", restored {restored} file(s)")
-                } else {
-                    String::new()
-                }
+                "stream failed — settled tool history without reverting files; recover {n}/{MAX_STREAM_RECOVERIES} ({err})",
             ),
         });
 
@@ -1007,8 +1009,10 @@ impl AgentLoop {
             callback(AgentEvent::Status {
                 message: format!("recovering… retrying model in {}s", backoff.as_secs()),
             });
-            tokio::time::sleep(backoff).await;
-            true
+            self.abort
+                .until_aborted(tokio::time::sleep(backoff))
+                .await
+                .is_ok()
         } else {
             callback(AgentEvent::Status {
                 message: "stream failed after recoveries — type continue to retry".into(),
@@ -1024,14 +1028,23 @@ impl AgentLoop {
         user_message: &str,
         callback: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<(), String> {
-        self.abort.clear();
+        if self.rlm_depth == 0 {
+            self.abort.clear();
+        }
+        self.run_with_current_abort(user_message, callback).await
+    }
+
+    pub(crate) async fn run_with_current_abort(
+        &mut self,
+        user_message: &str,
+        callback: &mut (dyn FnMut(AgentEvent) + Send),
+    ) -> Result<(), String> {
         if self.rlm_depth == 0 {
             crate::agent::ancestor::publish_goal(
                 self.state.goal.as_ref().map(|g| g.condition.as_str()),
             );
         }
         self.maybe_arm_default_goal(user_message, callback);
-        crate::tools::turn_snapshot::begin_turn();
         self.hooks.on_message(user_message);
         let user_msg = Message {
             role: Role::User,
@@ -1078,6 +1091,9 @@ impl AgentLoop {
                         }
                         Err(e2) if Self::is_transport_failure_msg(&e2) => {
                             let _ = self.recover_from_stream_failure(&e2, callback).await;
+                            if self.abort.is_aborted() {
+                                callback(AgentEvent::Aborted);
+                            }
                             Ok(())
                         }
                         Err(e2) => {
@@ -1086,6 +1102,9 @@ impl AgentLoop {
                         }
                     }
                 } else {
+                    if self.abort.is_aborted() {
+                        callback(AgentEvent::Aborted);
+                    }
                     Ok(())
                 }
             }
@@ -1260,6 +1279,7 @@ impl AgentLoop {
                     if self.recover_from_stream_failure(&e, callback).await {
                         continue;
                     }
+                    self.check_aborted()?;
                     return Ok(());
                 }
                 Err(e) => return Err(e),
@@ -1366,7 +1386,7 @@ impl AgentLoop {
                 // deterministic evidence says work remains. Bounded by strikes
                 // so a stuck model still stops after a few nudges.
                 if self.exit_gates_apply() {
-                    if let Some(reason) = self.deterministic_exit_blockers().await {
+                    if let Some(reason) = self.deterministic_exit_blockers().await? {
                         if self.exit_strikes < MAX_EXIT_STRIKES {
                             self.exit_strikes = self.exit_strikes.saturating_add(1);
                             callback(AgentEvent::Status {
@@ -1520,7 +1540,11 @@ impl AgentLoop {
         let mut last_err = None;
         for attempt in 0..5u32 {
             self.check_aborted()?;
-            match self.provider.chat_stream(&api_key, request.clone()).await {
+            match self
+                .abort
+                .until_aborted(self.provider.chat_stream(&api_key, request.clone()))
+                .await?
+            {
                 Ok(mut stream) => {
                     // Accumulate text/thinking by type, not by content_index.
                     // OpenAI-compat streams (DeepSeek and others) use index 0 for both
@@ -1529,8 +1553,8 @@ impl AgentLoop {
                     let mut text_buf = String::new();
                     let mut thinking_buf = String::new();
                     let mut thinking_signature: Option<String> = None;
-                    let mut tool_blocks: Vec<Option<Content>> = Vec::new();
-                    let mut tool_arg_buf: Vec<String> = Vec::new();
+                    let mut tool_blocks =
+                        std::collections::BTreeMap::<usize, (Content, String)>::new();
                     let usage: Option<Usage> = None;
                     let mut stop_reason: Option<StopReason> = None;
                     let model = String::new();
@@ -1565,39 +1589,26 @@ impl AgentLoop {
                                         thinking_signature = Some(signature);
                                     }
                                     DeltaType::ToolCallStart { id, name, input } => {
-                                        if tool_blocks.len() <= idx {
-                                            tool_blocks.resize(idx + 1, None);
-                                        }
-                                        if tool_arg_buf.len() <= idx {
-                                            tool_arg_buf.resize(idx + 1, String::new());
-                                        }
                                         callback(AgentEvent::ToolUseStart {
                                             id: id.clone(),
                                             name: name.clone(),
                                         });
-                                        tool_blocks[idx] = Some(Content {
+                                        let block = Content {
                                             content_type: ContentType::ToolUse,
                                             id: Some(id),
                                             name: Some(name),
                                             input: None,
                                             ..Default::default()
-                                        });
-                                        tool_arg_buf[idx] = input;
+                                        };
+                                        tool_blocks.insert(idx, (block, input));
                                     }
                                     DeltaType::ToolCallDelta { input } => {
-                                        let id = tool_blocks[idx]
-                                            .as_ref()
-                                            .and_then(|c| c.id.clone())
-                                            .unwrap_or_default();
-                                        callback(AgentEvent::ToolUseDelta {
-                                            id,
-                                            input: input.clone(),
-                                        });
-                                        if tool_arg_buf.len() <= idx {
-                                            tool_arg_buf.resize(idx + 1, String::new());
-                                            tool_arg_buf[idx] = input;
-                                        } else {
-                                            tool_arg_buf[idx].push_str(&input);
+                                        if let Some((block, args)) = tool_blocks.get_mut(&idx) {
+                                            callback(AgentEvent::ToolUseDelta {
+                                                id: block.id.clone().unwrap_or_default(),
+                                                input: input.clone(),
+                                            });
+                                            args.push_str(&input);
                                         }
                                     }
                                     DeltaType::Stop {
@@ -1612,9 +1623,6 @@ impl AgentLoop {
                                     last_err = Some(e);
                                     break;
                                 }
-                                callback(AgentEvent::Error {
-                                    message: format!("stream error: {:?}", e),
-                                });
                                 return Err(format!("stream error: {:?}", e));
                             }
                         }
@@ -1625,19 +1633,8 @@ impl AgentLoop {
                         callback(AgentEvent::Status {
                             message: format!("stream retry {}/5 after {:?}…", attempt + 1, err),
                         });
-                        tokio::time::sleep(delay).await;
+                        self.abort.until_aborted(tokio::time::sleep(delay)).await?;
                         continue;
-                    }
-
-                    for (i, block) in tool_blocks.iter_mut().enumerate() {
-                        if let Some(b) = block {
-                            if let Some(raw) = tool_arg_buf.get(i) {
-                                b.input = Some(match serde_json::from_str(raw) {
-                                    Ok(v) => v,
-                                    Err(e) => make_arg_parse_error_value(&e.to_string(), raw),
-                                });
-                            }
-                        }
                     }
 
                     let mut content = Vec::new();
@@ -1656,7 +1653,13 @@ impl AgentLoop {
                             ..Default::default()
                         });
                     }
-                    content.extend(tool_blocks.into_iter().flatten());
+                    content.extend(tool_blocks.into_values().map(|(mut block, raw)| {
+                        block.input = Some(match serde_json::from_str(&raw) {
+                            Ok(value) => value,
+                            Err(e) => make_arg_parse_error_value(&e.to_string(), &raw),
+                        });
+                        block
+                    }));
 
                     return Ok(AssistantMessage {
                         content,
@@ -1671,7 +1674,7 @@ impl AgentLoop {
                     callback(AgentEvent::Status {
                         message: format!("stream retry {}/5 after {:?}…", attempt + 1, e),
                     });
-                    tokio::time::sleep(delay).await;
+                    self.abort.until_aborted(tokio::time::sleep(delay)).await?;
                 }
                 Err(e) => return Err(format!("stream error: {:?}", e)),
             }
@@ -1843,7 +1846,7 @@ impl AgentLoop {
                 let truncated = if text.len() > TRUNCATE_LEN {
                     format!(
                         "{}... [truncated {} chars]",
-                        &text[..TRUNCATE_LEN],
+                        &text[..text.floor_char_boundary(TRUNCATE_LEN)],
                         text.len()
                     )
                 } else {
@@ -1914,9 +1917,9 @@ impl AgentLoop {
         };
 
         let result = self
-            .provider
-            .chat(&api_key, request)
-            .await
+            .abort
+            .until_aborted(self.provider.chat(&api_key, request))
+            .await?
             .map_err(|e| format!("Compaction failed: {:?}", e))?;
 
         let summary = result
