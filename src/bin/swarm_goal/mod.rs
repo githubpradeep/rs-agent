@@ -1,5 +1,6 @@
 use super::{
-    can_create, check_candidate, run_wave, Args, Check, FailedCandidate, Guest, Result, Snapshot,
+    can_create, check_candidate, run_wave, Acceptance, Args, Check, FailedCandidate, Guest, Result,
+    Snapshot,
 };
 use futures::{stream, StreamExt};
 use rs_agent::agent::truncate_tool_output as shorten;
@@ -10,7 +11,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-const MAX_ROUNDS: u32 = 3;
+pub(super) const MAX_ROUNDS: u32 = 3;
 const MAX_SCOUTS: u32 = 8;
 
 #[derive(Debug, Deserialize)]
@@ -70,7 +71,7 @@ fn parse_plan(
     Ok(plan.assignments)
 }
 
-async fn ask(
+pub(super) async fn ask(
     args: &Args,
     provider: &dyn Provider,
     stage: &str,
@@ -97,10 +98,18 @@ async fn ask(
         stream: false,
         thinking: None,
     };
-    let answer = provider
-        .chat(&key, request)
-        .await
-        .map_err(|e| format!("goal {stage} call failed: {e:?}"))?;
+    let answer = provider.chat(&key, request).await.map_err(|error| {
+        use rs_agent::ai::types::ProviderError::*;
+        let reason = match error {
+            Http(code, _) => return format!("goal {stage} returned HTTP {code}"),
+            Auth(_) => "authentication failed",
+            RateLimited(_) => "rate limited",
+            Timeout => "timed out",
+            Parse(_) => "invalid response",
+            Stream(_) | Other(_) => "request failed",
+        };
+        format!("goal {stage}: {reason}")
+    })?;
     if matches!(
         answer.stop_reason,
         Some(StopReason::MaxTokens | StopReason::ContentFiltered | StopReason::Error)
@@ -204,6 +213,7 @@ pub(super) async fn run(
     baseline: Arc<Snapshot>,
     check: &str,
     provider: Arc<dyn Provider>,
+    web: Option<Arc<super::swarm_web::Coordinator>>,
 ) -> Result<String> {
     if args.requests < 4 {
         return Err(
@@ -257,8 +267,10 @@ pub(super) async fn run(
         .collect()
         .await;
     let mut seed = baseline.clone();
+    let mut acceptance = Acceptance::new(&baseline, check, web);
     let mut previous: Option<FailedCandidate> = None;
     let mut history = Vec::new();
+    let mut wave_evidence = Vec::new();
     for round in 1..=MAX_ROUNDS {
         if credits < 2 {
             break;
@@ -275,15 +287,18 @@ pub(super) async fn run(
                 json!({"rejected_diff": shorten(&candidate.diff, 8000), "acceptance_output": shorten(&candidate.evidence, 4000)})
             }
             None => {
-                json!({"baseline_failure": failure, "previous_wave": if round == 1 { "" } else { "No changed candidate reached a completed check. Choose a narrower, directly actionable assignment." }})
+                json!({"baseline_failure": failure})
             }
         };
         eprintln!("goal: planning {stage} round {round}");
         let assignments = plan(args, provider.as_ref(), (stage,
             "Use the findings and check evidence to assign concrete changes. Prefer distinct file scopes \
              for complementary work. In repair rounds workers start from the rejected diff shown; \
-             diagnose the current failure and assign a different next action. Do not alter acceptance criteria."),
-            &json!({"goal": args.prompt, "file_previews": previews, "findings": findings, "check_evidence": feedback, "previous_assignments": history}),
+             diagnose the current failure and assign a different next action. If workers completed \
+             without a checkable edit, assign a concrete change rather than more investigation. \
+             If checks timed out, distinguish a timeout from a failed assertion. \
+             Do not alter acceptance criteria."),
+            &json!({"goal": args.prompt, "file_previews": previews, "findings": findings, "check_evidence": feedback, "previous_assignments": history, "wave_outcomes": wave_evidence}),
             limit, &seed, &mut credits,
         ).await?;
         let wave_credits = credits
@@ -327,9 +342,8 @@ pub(super) async fn run(
         );
         let wave = run_wave(
             args,
-            &baseline,
+            &mut acceptance,
             seed.clone(),
-            check,
             &briefs,
             &provider,
             wave_credits,
@@ -343,6 +357,19 @@ pub(super) async fn run(
             );
             return Ok(patch);
         }
+        eprintln!(
+            "goal: round {round} incomplete ({} workers returned, {} stopped, {} checks, {} timeouts, {} previously rejected candidates)",
+            wave.completed, wave.stopped, wave.checked, wave.timed_out, wave.repeated
+        );
+        wave_evidence.push(json!({
+            "round": round,
+            "workers_returned": wave.completed,
+            "workers_stopped": wave.stopped,
+            "checks_run": wave.checked,
+            "checks_timed_out": wave.timed_out,
+            "previously_rejected_candidates": wave.repeated,
+            "new_rejected_candidate_available": wave.failed.is_some(),
+        }));
         if let Some(failed) = wave.failed {
             seed = Arc::new(failed.files.clone());
             previous = Some(failed);

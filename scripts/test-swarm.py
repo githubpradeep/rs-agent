@@ -18,6 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 TASK = ROOT / "evals/tasks/fix_bug"
 FIXTURE = "math_util.py"
 APPROACHES = ("reproducing", "data flow", "boundary inputs", "similar working")
+NO_CHANGE_CASES = ("goal-recover", "goal-exhaust")
+GOAL_CASES = ("goal", "goal-clean", "goal-new", "goal-repeat", *NO_CHANGE_CASES)
 
 
 def goal_reply(req, counts, mode):
@@ -53,6 +55,19 @@ def goal_reply(req, counts, mode):
             ]}
         else:
             assert stage == "repair"
+            outcome = data["wave_outcomes"][-1]
+            if mode in NO_CHANGE_CASES:
+                assert outcome["workers_returned"] == 2
+                assert outcome["checks_run"] == 0
+                assert not outcome["new_rejected_candidate_available"]
+                assert "AssertionError" in data["check_evidence"]["baseline_failure"]
+                result = {"assignments": [
+                    {"files": [FIXTURE], "brief": "Make a concrete edit and update the version."},
+                    {"files": [version], "brief": "Try a complementary change."},
+                ]}
+                content = json.dumps(result)
+                payload = {"choices": [{"message": {"content": content}, "finish_reason": "stop"}]}
+                return "application/json", json.dumps(payload).encode()
             evidence = data["check_evidence"]
             assert "expected format version 2" in evidence["acceptance_output"], evidence
             assert "+    return a + b\n" in evidence["rejected_diff"]
@@ -65,12 +80,25 @@ def goal_reply(req, counts, mode):
         return "application/json", json.dumps(payload).encode()
 
     results = [m["content"] for m in msgs if m["role"] == "tool"]
-    if "Repair the version" in user:
+    if mode in NO_CHANGE_CASES:
+        repairing = "Make a concrete edit" in user or "Try a complementary change" in user
+        counts["repair-worker" if repairing else "implementation-worker"] += 1
+        if repairing and mode == "goal-recover" and "Make a concrete edit" in user:
+            name, args = "bash", {"command": "sed -i 's/return a + b + 1/return a + b/' math_util.py && echo 2 > version.txt"}
+        else:
+            name, args = None, {}
+    elif "Repair the version" in user:
         counts["repair-worker"] += 1
         assert "expected format version 2" in user
         # Confirm the repair guest is seeded with the rejected combined patch.
         name = "edit"
-        args = {"file_path": version, "old_string": "3\n", "new_string": "2\n"}
+        if mode == "goal-repeat":
+            if results:
+                assert "expected format version 2" in results[-1]
+            args = {"file_path": version, "old_string": "1\n" if results else "3\n",
+                    "new_string": "2\n" if results else "1\n"}
+        else:
+            args = {"file_path": version, "old_string": "3\n", "new_string": "2\n"}
     else:
         counts["implementation-worker"] += 1
         if results:
@@ -112,9 +140,10 @@ def handler(mode, counts, busy):
                 self.end_headers()
                 self.wfile.write(payload)
                 return
-            assert {tool["function"]["name"] for tool in req["tools"]} == {
-                "read", "write", "edit", "bash"
-            }
+            expected_tools = {"read", "write", "edit", "bash"}
+            if mode == "web-project":
+                expected_tools.update(("websearch", "webfetch"))
+            assert {tool["function"]["name"] for tool in req["tools"]} == expected_tools
             idx = next(i for i, marker in enumerate(APPROACHES) if marker in user)
             if mode == "queue":
                 assert "assigned hypothesis 0" in user
@@ -128,6 +157,13 @@ def handler(mode, counts, busy):
             elif mode == "ceiling":
                 clipped = True
                 name, args = "edit", {"file_path": FIXTURE, "old_string": "return a + b + 1", "new_string": "return a + b"}
+            elif mode == "web-project":
+                if not results:
+                    name, args = "webfetch", {"url": "https://example.com/"}
+                else:
+                    page = json.loads(results[-1])
+                    assert page["id"].startswith("S-") and page["url"] == "https://example.com/"
+                    name, args = "bash", {"command": "test -z \"${EXA_API_KEY+x}\" && sed -i 's/return a + b + 1/return a + b/' math_util.py"}
             elif mode == "shell":
                 name, args = "bash", {"command": "sed -i 's/return a + b + 1/return a + b/' math_util.py; exit 7"}
             elif mode == "combine":
@@ -193,7 +229,7 @@ def run_case(args, mode):
         check = repo / "check.sh"
         check.write_text("set -e\ntest ! -e guest-only\n" + (TASK / "check.sh").read_text())
         version = "formats/version.txt" if mode == "goal-new" else "version.txt"
-        if mode in ("combine", "goal", "goal-clean", "goal-new"):
+        if mode in ("combine", *GOAL_CASES):
             (repo / "version.txt").write_text("2\n" if mode == "goal-clean" else "1\n")
             with check.open("a") as f:
                 f.write(f'\ntest "$(cat {version})" = 2 || {{ echo "expected format version 2" >&2; exit 1; }}\n')
@@ -208,7 +244,7 @@ def run_case(args, mode):
                 "--provider", "openai", "--base-url", f"http://127.0.0.1:{server.server_port}",
                 "--model", "swarm-test", "--prompt", (TASK / "prompt.txt").read_text(),
                 "--output-tokens", "3072" if mode == "length" else "256",
-                "--attempts", "1000" if mode == "queue" else "2" if mode in ("combine", "goal", "goal-new") else "4" if mode in ("four", "pool", "dedup") else "1",
+                "--attempts", "1000" if mode == "queue" else "2" if mode in ("combine", *GOAL_CASES) else "4" if mode in ("four", "pool", "dedup") else "1",
                 "--concurrency", "1" if mode == "queue" else "4",
                 "--requests", {"queue":"1000","pool":"8","length":"4","shell":"1","combine":"2"}.get(mode, "16"),
                 "--timeout", "120",
@@ -220,10 +256,14 @@ def run_case(args, mode):
                 briefs.write_text("".join(
                     f"{APPROACHES[i % len(APPROACHES)]} assigned hypothesis {i}\n" for i in range(attempts)))
                 cmd.extend(["--briefs", str(briefs)])
-            if mode in ("combine", "goal", "goal-clean", "goal-new"):
+            if mode in ("combine", *GOAL_CASES):
                 cmd.extend(["--file", "version.txt"])
             if mode == "goal-new":
                 cmd.extend(["--create-under", "formats"])
+            if mode == "web-project":
+                evidence = repo / "web-evidence.json"
+                cmd.extend(["--web", "--evidence", str(evidence)])
+                env["EXA_API_KEY"] = "unused-fixture"
             initial = sorted(f.name for f in repo.iterdir())
             start = time.monotonic()
             try:
@@ -244,7 +284,8 @@ def run_case(args, mode):
                             proc.kill()
                             proc.wait()
                 assert (repo / FIXTURE).read_text() == original
-                assert sorted(f.name for f in repo.iterdir()) == initial
+                expected = sorted([*initial, evidence.name]) if mode == "web-project" else initial
+                assert sorted(f.name for f in repo.iterdir()) == expected
                 if mode == "cancel":
                     assert proc.returncode != 0 and not stdout and "swarm cancelled" in stderr, stderr
                     assert "attempt 1: bash" in stderr, stderr
@@ -260,6 +301,10 @@ def run_case(args, mode):
                 elif mode == "goal-clean":
                     assert proc.returncode == 0 and not stdout and not counts, stderr
                     assert "Baseline already passes" in stderr
+                elif mode == "goal-exhaust":
+                    assert proc.returncode != 0 and not stdout, stderr
+                    assert counts["repair"] == 2 and counts["repair-worker"] == 4, counts
+                    assert stderr.count("acceptance check:") == 1 and "goal not achieved" in stderr
                 elif mode == "ceiling":
                     assert proc.returncode != 0 and not stdout, stderr
                     assert counts == {0: 1} and "output truncated at the configured ceiling" in stderr
@@ -272,6 +317,10 @@ def run_case(args, mode):
                     assert proc.returncode == 0, stderr
                     if mode == "one":
                         assert counts == {0: 3}, counts
+                    elif mode == "web-project":
+                        assert counts == {0: 2}, counts
+                        saved = json.loads(evidence.read_text())
+                        assert saved["accepted"] and len(saved["sources"]) == 1, saved
                     elif mode == "pool":
                         assert counts[0] == 4 and sum(counts.values()) <= 8, counts
                         assert "Exit: Some(1)" in stderr
@@ -279,11 +328,19 @@ def run_case(args, mode):
                         assert counts == {0: 4} and "retrying truncated turn with 3072" in stderr
                     elif mode in ("queue", "shell"):
                         assert counts == {0: 1}, counts
-                    elif mode in ("goal", "goal-new"):
+                    elif mode == "goal-recover":
+                        assert counts["repair"] == 1, counts
+                        assert "round 1 incomplete (2 workers returned, 0 stopped, 0 checks" in stderr
+                        assert "accepted in round 2" in stderr and "+2\n" in stdout
+                    elif mode in ("goal", "goal-new", "goal-repeat"):
                         assert counts == {"survey": 1, "investigate": 2, "implement": 1,
-                                          "implementation-worker": 4, "repair": 1, "repair-worker": 1}, counts
+                                          "implementation-worker": 4, "repair": 1,
+                                          "repair-worker": 2 if mode == "goal-repeat" else 1}, counts
                         assert "combined attempts" in stderr and "accepted in round 2" in stderr, stderr
                         assert "+2\n" in stdout
+                        if mode == "goal-repeat":
+                            assert "reusing an earlier acceptance rejection" in stderr
+                            assert stderr.count("acceptance check:") == 5, stderr
                         if mode == "goal-new":
                             assert "--- /dev/null\n+++ b/formats/version.txt" in stdout
                             assert "diff --git a/formats/empty.txt b/formats/empty.txt\nnew file mode 100644\n" in stdout
@@ -315,5 +372,5 @@ if __name__ == "__main__":
     parser.add_argument("python")
     parser.add_argument("--case", action="append")
     args = parser.parse_args()
-    for case in args.case or ("goal", "goal-clean", "goal-new", "one", "four", "reject", "cancel", "pool", "length", "queue", "dedup", "ceiling", "shell", "combine"):
+    for case in args.case or (*GOAL_CASES, "one", "four", "reject", "cancel", "pool", "length", "queue", "dedup", "ceiling", "shell", "combine"):
         run_case(args, case)

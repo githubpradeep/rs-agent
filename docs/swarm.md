@@ -7,6 +7,64 @@ including uncommitted edits, and runs workers and checks in separate Unkernel
 guests. A passing patch goes to stdout; progress and check output go to stderr.
 The runner never applies a patch to the checkout.
 
+## Web access is a worker capability
+
+Add `--web --evidence NEW_FILE.json` to a swarm goal to let workers search and
+fetch public pages. It works with or without project files. The coordinator
+owns the web client, cache, shared `--web-requests` limit, and dated source
+excerpts. Workers can follow leads, but search results aren't evidence until
+the page is fetched. Unkernel guests still have no network; tool calls go
+through the coordinator.
+
+With `OPENROUTER_API_KEY` and `MODEL` set, also set `EXA_API_KEY` or save
+`exa = "your-key"` under `[api_keys]` in `~/.rs-agent/secrets.toml`:
+
+```sh
+cargo run --bin rs-agent-swarm -- --model "$MODEL" --web \
+  --prompt "Explore AI startup ideas in India" \
+  --accept "Give concrete ideas with a buyer, a problem, and a cheap demand test" \
+  --evidence india-ai-evidence.json > india-ai-report.md
+```
+
+Without project files, workers use the same model runtime and request budget
+without booting a guest. The coordinator assembles their work and asks a
+separate model call to judge the answer against the original prompt and any
+`--accept` requirements and checks whether cited excerpts support the claims.
+The coordinator checks that inline source IDs exist. Missing work, failed checks, and malformed
+replies feed a new wave, up to three waves within `--requests`. A rejected
+run saves its partial candidate, sources, and missing requirements and exits
+nonzero without emitting an accepted report. Cancellation and the outer
+deadline can still interrupt the run before an evidence file is saved.
+
+For **web-backed startup or market opportunity goals**, the first wave discovers
+leads, not recommendations. The coordinator assigns a fresh investigator to
+try to disprove each selected opening. `--attempts` limits the leads selected;
+`--concurrency` limits active workers, not the size of the investigation queue.
+Open questions can trigger another assignment. Killed leads are not promoted
+by a later summarizer.
+
+A survivor needs quoted buyer/workaround evidence and evidence about a named
+alternative from distinct hosts, a reason the buyer would switch, and a cheap
+demand test. Both quotes must match pages read by an investigator for that lead.
+A supported rejection needs actual counterevidence. An unsupported idea stays
+unverified, and if all leads lack evidence the run exits incomplete, not
+“there is no market.” The evidence JSON records the leads, worker assignments,
+reads, dispositions and remaining request budget. Model judgment still matters:
+different hosts need not be independent, and a quote is not proof of demand.
+
+When project files are supplied, the Bash acceptance script remains the
+authority. Web fetching supports public HTML and text, not browser-rendered
+pages or logged-in sessions. Do not include private information in search
+queries. Model-based acceptance is not a proof of accuracy.
+
+Test answer recovery without API keys:
+
+```sh
+cargo build --bin rs-agent-swarm
+python3 scripts/test-swarm-answer.py target/debug/rs-agent-swarm
+python3 scripts/test-swarm-diligence.py target/debug/rs-agent-swarm
+```
+
 ## Prepare and run
 
 From a source checkout, with stable Rust, Node 24+ with JSPI, and npm:
@@ -132,7 +190,9 @@ This is wheel-only setup, not a general package manager or build-image loader.
    even a nonzero shell exit, capture selected files and authorized additions. If they changed,
    enqueue the candidate and wait for feedback before spending another model
    call. At most one additional guest runs the acceptance command; rejected
-   diffs are deduplicated across workers. A worker can revise a rejected edit.
+   snapshots are deduplicated across workers and waves. An exact repeat gets
+   the prior check output rather than another check guest. A worker can revise
+   a rejected edit.
    `--check-timeout` bounds a check command (default 30 seconds).
 4. **Combine complementary work.** When a candidate fails the check, try one
    untested pairing with a recent worker that changed different files. Run the
@@ -140,9 +200,12 @@ This is wheel-only setup, not a general package manager or build-image loader.
    eight workers' latest failed snapshots. Never guess how to resolve two
    edits to the same file; this is bounded pairwise integration, not a general
    merge engine.
-5. **Replan or stop on evidence.** If a wave fails, the coordinator can start
-   another from a rejected snapshot, sharing its diff and check output with
-   the planner. There are at most three implementation waves. Every check
+5. **Replan or stop on evidence.** A worker saying it is done does not close
+   the goal. The next plan sees worker completion and failure counts,
+   whether edits reached a check, timeouts, and repeated candidates. When
+   available, it also receives the last newly rejected snapshot's diff and
+   check output. There are at most three implementation waves. If none
+   passes, the command exits nonzero without a patch. Every check
    still uses the original acceptance script, and any final patch is relative
    to the original project snapshot. The first passing candidate wins, even
    when the tool call that produced it used the worker's last credit. The

@@ -28,10 +28,10 @@ the way.
 **Trust:** `repl` is unsandboxed `python3`. Read [`docs/trust.md`](docs/trust.md)
 before running with `-a`.
 
-**Experimental:** [`rs-agent-swarm`](docs/swarm.md) plans a coding goal, delegates
-investigations and edits, and revises its plan from failed checks. It runs
-workers in disposable Unkernel guests and returns a checked patch without
-touching your checkout. It is separate from the normal CLI and TUI.
+**Experimental:** [`rs-agent-swarm`](docs/swarm.md) assigns parts of a goal to
+workers, checks the result, and replans if it falls short. Give it a project
+and a check to get a patch, or ask for a written answer. `--web` gives workers
+public search and page fetching for either kind of goal.
 
 ## Quickstart (OpenRouter)
 
