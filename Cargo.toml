@@ -2,6 +2,7 @@
 name = "rs-agent"
 version = "0.1.0"
 edition = "2021"
+default-run = "rs-agent"
 description = "Lean terminal coding agent with Deep Context: a persistent REPL keeps huge files out of the window"
 license = "MIT"
 repository = "https://github.com/githubpradeep/rs-agent"

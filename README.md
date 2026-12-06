@@ -28,6 +28,11 @@ the way.
 **Trust:** `repl` is unsandboxed `python3`. Read [`docs/trust.md`](docs/trust.md)
 before running with `-a`.
 
+**Experimental:** [`rs-agent-swarm`](docs/swarm.md) plans a coding goal, delegates
+investigations and edits, and revises its plan from failed checks. It runs
+workers in disposable Unkernel guests and returns a checked patch without
+touching your checkout. It is separate from the normal CLI and TUI.
+
 ## Quickstart (OpenRouter)
 
 Requirements: a stable Rust toolchain and `python3` on `PATH` (Deep Context

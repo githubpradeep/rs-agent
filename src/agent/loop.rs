@@ -289,6 +289,9 @@ pub struct AgentLoop {
     max_iterations: usize,
     permission_tx: Option<channel::Sender<PendingPermission>>,
     compacted_up_to: usize,
+    archive_trajectory: bool,
+    // Current and maximum completion size for runners that retry cut-off turns.
+    adaptive_output: Option<(u32, u32)>,
     overflow_retried: bool,
     blank_retries: u8,
     /// Soft recoveries after provider stream/transport death (per `run_loop`).
@@ -334,6 +337,8 @@ impl AgentLoop {
             max_iterations: 99999,
             permission_tx: None,
             compacted_up_to: 0,
+            archive_trajectory: true,
+            adaptive_output: None,
             overflow_retried: false,
             blank_retries: 0,
             stream_recoveries: 0,
@@ -376,6 +381,20 @@ impl AgentLoop {
 
     pub fn with_hooks(mut self, hooks: HookRegistry) -> Self {
         self.hooks = hooks;
+        self
+    }
+
+    /// Keep conversation history and large tool results in memory. Disposable
+    /// workers cannot retrieve a tool result from a host-side spill file.
+    pub fn without_trajectory_archive(mut self) -> Self {
+        self.archive_trajectory = false;
+        self
+    }
+
+    /// Replay a length-truncated response from the last complete turn. Never
+    /// dispatch tool calls from the discarded response, even if they parse.
+    pub fn with_adaptive_output(mut self, initial: u32, ceiling: u32) -> Self {
+        self.adaptive_output = Some((initial.clamp(1, ceiling.max(1)), ceiling.max(1)));
         self
     }
 
@@ -1294,6 +1313,20 @@ impl AgentLoop {
                 cache_read_tokens: self.state.total_cache_read_tokens,
             });
 
+            if matches!(assistant_msg.stop_reason, Some(StopReason::MaxTokens)) {
+                if let Some((limit, ceiling)) = &mut self.adaptive_output {
+                    if *limit == *ceiling {
+                        return Err(format!(
+                            "output truncated at the configured ceiling ({ceiling})"
+                        ));
+                    }
+                    *limit = limit.saturating_mul(2).min(*ceiling);
+                    callback(AgentEvent::Status {
+                        message: format!("retrying truncated turn with {limit} output tokens"),
+                    });
+                    continue;
+                }
+            }
             let tool_calls: Vec<Content> = assistant_msg
                 .content
                 .iter()
@@ -1475,7 +1508,11 @@ impl AgentLoop {
                 None,
             )
         } else {
-            (self.provider.default_max_tokens(), Some(0.0))
+            (
+                self.adaptive_output
+                    .map_or_else(|| self.provider.default_max_tokens(), |(limit, _)| limit),
+                Some(0.0),
+            )
         };
 
         let mut system = self.state.system_prompt.clone();
@@ -1747,6 +1784,15 @@ impl AgentLoop {
     }
 
     fn store_tool_result(&mut self, id: &str, name: &str, content: &str, is_error: bool) {
+        if !self.archive_trajectory {
+            self.state.add_tool_result(
+                id.to_string(),
+                name.to_string(),
+                truncate_tool_output(content, MAX_TOOL_OUTPUT_CHARS),
+                is_error,
+            );
+            return;
+        }
         let original_len = content.chars().count();
         // Prefer durable spill when over line/byte limits; fall back to head+tail char cap.
         let spilled = crate::tools::truncate_store::truncate_or_spill(content);
@@ -1938,16 +1984,19 @@ impl AgentLoop {
         pins.merge(collect_pins_from_messages(&keep_msgs));
         let summary = append_pins_to_summary(&summary, &pins);
 
-        let archived = match crate::agent::trajectory::archive(&to_summarize) {
-            Ok(steps) => steps,
-            Err(e) => {
-                callback(AgentEvent::Status {
-                    message: format!("trajectory archive failed: {e}"),
-                });
-                Vec::new()
+        let index = if self.archive_trajectory {
+            match crate::agent::trajectory::archive(&to_summarize) {
+                Ok(steps) => crate::agent::trajectory::format_index(&steps),
+                Err(e) => {
+                    callback(AgentEvent::Status {
+                        message: format!("trajectory archive failed: {e}"),
+                    });
+                    String::new()
+                }
             }
+        } else {
+            String::new()
         };
-        let index = crate::agent::trajectory::format_index(&archived);
         let older = previous_summary
             .as_deref()
             .map(crate::agent::trajectory::older_tier)

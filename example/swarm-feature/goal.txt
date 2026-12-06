@@ -1,0 +1,7 @@
+Add an opt-in JSON output format to the inventory CLI. With --format json,
+write a JSON object with an items array of {"sku": string, "quantity": integer}
+records in CSV input order and a total_quantity integer. An empty input with
+just headers has no items and a total of zero. Put the JSON rendering in an
+importable formats/json_report.py module with a render(items) function that
+returns the JSON text from (sku, quantity) pairs. Keep the default text output
+unchanged, also accept --format text explicitly, and reject unknown formats.

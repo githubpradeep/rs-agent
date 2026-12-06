@@ -1,0 +1,1 @@
+Make the readiness report correct. Ready tasks are unfinished tasks whose dependencies have all completed, in original input order. Blocked counts only unfinished tasks not ready, ignoring completed IDs absent from the graph.

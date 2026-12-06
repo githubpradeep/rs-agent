@@ -92,7 +92,7 @@ pub fn weak_model_user_warning(model: &str) -> Option<String> {
 pub fn weak_model_system_note() -> &'static str {
     r#"WEAK-MODEL MODE (harness):
 - Call ONE tool at a time; wait for the result before the next tool.
-- Use exact tool names: read, write, edit, bash, grep, ls, find, webfetch, websearch, repl.
+- Use only tool names and arguments from the tool definitions supplied for this request.
 - write requires {"file_path":"...","content":"..."}. edit requires file_path, old_string, new_string.
 - If a tool returns an error, FIX the arguments and retry — do not invent success.
 - Prefer short bash commands; prefer edit over rewriting whole files."#

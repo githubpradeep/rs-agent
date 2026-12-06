@@ -1,0 +1,2 @@
+Own paired.py only. A different worker owns report.py. Implement ready-task selection as specified; submit your edit even though it cannot solve the other worker's part.
+Own report.py only. A different worker owns paired.py. Assume pending implements its documented contract. Fix blocked-task counting; submit your edit even though it cannot solve the other worker's part.
