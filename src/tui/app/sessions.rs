@@ -18,19 +18,8 @@ impl App {
         }
     }
 
-    /// Rebuild chat + timeline from API messages, keeping the banner system opener.
     pub(super) fn apply_transcript_messages(&mut self, messages: &[Message]) {
-        let opener = self
-            .messages
-            .first()
-            .filter(|m| m.role == "system")
-            .cloned();
-        let mut rebuilt = Vec::new();
-        if let Some(sys) = opener {
-            rebuilt.push(sys);
-        }
-        rebuilt.extend(api_messages_to_chat(messages));
-        self.messages = rebuilt;
+        self.messages = api_messages_to_chat(messages);
         self.timeline_entries = summarize_api_messages(messages);
         if self.timeline_selection >= self.timeline_entries.len() {
             self.timeline_selection = self.timeline_entries.len().saturating_sub(1);
@@ -69,7 +58,6 @@ impl App {
         self.status = "ready".into();
         self.near_limit = false;
         self.queued_steers = 0;
-        self.provider_auto_continues = 0;
         crate::agent::trajectory::set_session(&self.session_id);
         if self.show_sessions_panel {
             self.sessions_panel
@@ -78,12 +66,7 @@ impl App {
     }
 
     fn clear_chat_ui_for_new_session(&mut self) {
-        let opener = self
-            .messages
-            .first()
-            .filter(|m| m.role == "system")
-            .cloned();
-        self.messages = opener.into_iter().collect();
+        self.messages.clear();
         self.timeline_entries.clear();
         self.timeline_selection = 0;
         self.goal_indicator.clear();
@@ -102,7 +85,6 @@ impl App {
         self.scroll_offset = 0;
         self.near_limit = false;
         self.queued_steers = 0;
-        self.provider_auto_continues = 0;
     }
 
     fn focus_runtime(&mut self, id: &str) {

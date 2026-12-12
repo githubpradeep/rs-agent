@@ -16,10 +16,10 @@ impl App {
             KeyCode::BackTab => {
                 self.cycle_tool_output_tab(-1);
             }
-            KeyCode::Up | KeyCode::Char('k') if self.show_repl_panel => {
+            KeyCode::Up if self.show_repl_panel => {
                 self.cycle_tool_output_tab(-1);
             }
-            KeyCode::Down | KeyCode::Char('j') if self.show_repl_panel => {
+            KeyCode::Down if self.show_repl_panel => {
                 self.cycle_tool_output_tab(1);
             }
             KeyCode::PageUp if self.show_repl_panel => {
@@ -34,9 +34,6 @@ impl App {
                     let text = std::mem::take(&mut self.input);
                     self.queued_steers += 1;
                     self.steer_queue.push(text.clone());
-                    let _ = self
-                        .command_tx
-                        .send(AppCommand::Steer { text: text.clone() });
                     self.messages.push(ChatMessage {
                         role: "user".to_string(),
                         text: format!("[steer] {}", text),

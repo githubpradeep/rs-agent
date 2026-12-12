@@ -186,7 +186,8 @@ cargo run --release -- --provider openrouter
 | `i` | Normal | Enter insert mode |
 | `Esc` | Insert (idle) | Back to normal mode |
 | `Esc` | Waiting (agent running) | **Abort** the current turn |
-| `Enter` | Waiting (agent running) | **Steer** — queue a follow-up for the next turn |
+| `Enter` | Waiting (agent running) | **Steer** — add instructions before the next model request |
+| `Tab` | Waiting (agent running) | Show or cycle tool output; `/output` toggles the panel when idle |
 | `Enter` | Insert | Submit message / run a `/command` |
 | `@` | Insert | Fuzzy file picker |
 | `↑` `↓` | Insert | Cycle input history |
@@ -201,6 +202,13 @@ cargo run --release -- --provider openrouter
 | `d` / `Esc` | Permission prompt | Deny |
 | `^P` | Any | Cycle provider/model |
 | `^C` | Any | Quit |
+
+Thinking and tool output start collapsed. Pasted prompts keep their line breaks,
+and an unsent draft stays in the input when the agent finishes.
+
+The agent retries a transient provider failure at most twice before output
+starts. An interrupted response or turn timeout stops the turn. Review any
+completed edits before asking the agent to continue.
 
 Core slash commands:
 

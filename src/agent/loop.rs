@@ -26,8 +26,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing;
 
+#[cfg(test)]
+#[path = "turn_tests.rs"]
+mod turn_tests;
+
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
+    SaveFailed {
+        message: String,
+    },
     TextDelta {
         text: String,
     },
@@ -291,8 +298,6 @@ pub struct AgentLoop {
     compacted_up_to: usize,
     overflow_retried: bool,
     blank_retries: u8,
-    /// Soft recoveries after provider stream/transport death (per `run_loop`).
-    stream_recoveries: u8,
     abort: AbortFlag,
     steer: SteerQueue,
     call_tree: CallTree,
@@ -336,7 +341,6 @@ impl AgentLoop {
             compacted_up_to: 0,
             overflow_retried: false,
             blank_retries: 0,
-            stream_recoveries: 0,
             abort: AbortFlag::new(),
             steer: SteerQueue::new(),
             call_tree: CallTree::new(),
@@ -896,8 +900,10 @@ impl AgentLoop {
         }
     }
 
-    fn inject_steer_messages(&mut self, callback: &mut (dyn FnMut(AgentEvent) + Send)) {
-        for text in self.steer.drain() {
+    fn inject_steer_messages(&mut self, callback: &mut (dyn FnMut(AgentEvent) + Send)) -> bool {
+        let pending = self.steer.drain();
+        let injected = !pending.is_empty();
+        for text in pending {
             callback(AgentEvent::Status {
                 message: format!("steering: {}", text.chars().take(80).collect::<String>()),
             });
@@ -910,34 +916,16 @@ impl AgentLoop {
                 }],
             });
         }
+        injected
     }
 
     fn is_retryable(err: &ProviderError) -> bool {
         match err {
             ProviderError::RateLimited(_) | ProviderError::Timeout => true,
             ProviderError::Stream(_) => true,
-            ProviderError::Http(code, _) if (500..=599).contains(code) || *code == 429 => true,
-            ProviderError::Http(_, msg)
-                if msg.contains("error sending request")
-                    || msg.contains("connection")
-                    || msg.contains("timed out")
-                    || msg.contains("Broken pipe") =>
-            {
-                true
-            }
-            ProviderError::Other(msg)
-                if msg.contains("error sending request")
-                    || msg.contains("connection")
-                    || msg.contains("stream")
-                    || msg.contains("timed out")
-                    || msg.contains("Broken pipe") =>
-            {
-                true
-            }
-            _ => {
-                let s = format!("{err:?}");
-                Self::is_transport_failure_msg(&s)
-            }
+            ProviderError::Http(code, _) => matches!(code, 408 | 429 | 500..=599),
+            ProviderError::Other(message) => Self::is_transport_failure_msg(message),
+            ProviderError::Auth(_) | ProviderError::Parse(_) => false,
         }
     }
 
@@ -972,57 +960,6 @@ impl AgentLoop {
         }
     }
 
-    /// Settle tool history and inject a recovery nudge. Keep completed edits.
-    /// Returns `true` if the outer loop should `continue` (retry the turn).
-    async fn recover_from_stream_failure(
-        &mut self,
-        err: &str,
-        callback: &mut (dyn FnMut(AgentEvent) + Send),
-    ) -> bool {
-        const MAX_STREAM_RECOVERIES: u8 = 3;
-
-        let _ = self.state.settle_dangling_tools();
-
-        self.stream_recoveries = self.stream_recoveries.saturating_add(1);
-        let n = self.stream_recoveries;
-
-        callback(AgentEvent::Status {
-            message: format!(
-                "stream failed — settled tool history without reverting files; recover {n}/{MAX_STREAM_RECOVERIES} ({err})",
-            ),
-        });
-
-        self.state.add_message(Message {
-            role: Role::User,
-            content: vec![Content {
-                content_type: ContentType::Text,
-                text: Some(format!(
-                    "[recover] Provider stream failed (attempt {n}/{MAX_STREAM_RECOVERIES}): {err}\n\
-                     Continue from the last good state. Prefer small tool calls."
-                )),
-                ..Default::default()
-            }],
-        });
-
-        if n < MAX_STREAM_RECOVERIES {
-            let backoff = Duration::from_secs(2u64.saturating_mul(n as u64));
-            callback(AgentEvent::Status {
-                message: format!("recovering… retrying model in {}s", backoff.as_secs()),
-            });
-            self.abort
-                .until_aborted(tokio::time::sleep(backoff))
-                .await
-                .is_ok()
-        } else {
-            callback(AgentEvent::Status {
-                message: "stream failed after recoveries — type continue to retry".into(),
-            });
-            // Soft end: do not surface as hard Error / do not leave Waiting wedged.
-            callback(AgentEvent::Done);
-            false
-        }
-    }
-
     pub async fn run(
         &mut self,
         user_message: &str,
@@ -1046,74 +983,33 @@ impl AgentLoop {
         }
         self.maybe_arm_default_goal(user_message, callback);
         self.hooks.on_message(user_message);
-        let user_msg = Message {
+        self.state.add_message(Message {
             role: Role::User,
             content: vec![Content {
                 content_type: ContentType::Text,
-                text: Some(user_message.to_string()),
-                id: None,
-                name: None,
-                input: None,
-                tool_use_id: None,
-                content: None,
-                signature: None,
-                thinking: None,
-                is_error: false,
+                text: Some(user_message.to_owned()),
+                ..Default::default()
             }],
-        };
-        self.state.add_message(user_msg);
+        });
 
-        match self.run_loop(callback).await {
-            Ok(()) => Ok(()),
-            Err(e) if e == "aborted" => {
-                // Unsettled tools become interrupted error results so the
-                // next turn never sends unpaired tool_use to the provider.
-                let (syn, drop) = self.state.repair_tool_pairing();
-                if syn > 0 || drop > 0 {
-                    callback(AgentEvent::Status {
-                        message: format!(
-                            "repaired tool history on abort ({syn} synthesized, {drop} dropped)"
-                        ),
-                    });
-                }
-                callback(AgentEvent::Aborted);
-                Ok(())
-            }
-            // Transport death that escaped run_loop: soft-recover instead of hard Error.
-            Err(e) if Self::is_transport_failure_msg(&e) => {
-                if self.recover_from_stream_failure(&e, callback).await {
-                    // One last outer retry of the whole loop body via a fresh stream call.
-                    match self.run_loop(callback).await {
-                        Ok(()) => Ok(()),
-                        Err(e2) if e2 == "aborted" => {
-                            callback(AgentEvent::Aborted);
-                            Ok(())
-                        }
-                        Err(e2) if Self::is_transport_failure_msg(&e2) => {
-                            let _ = self.recover_from_stream_failure(&e2, callback).await;
-                            if self.abort.is_aborted() {
-                                callback(AgentEvent::Aborted);
-                            }
-                            Ok(())
-                        }
-                        Err(e2) => {
-                            callback(AgentEvent::Done);
-                            Err(e2)
-                        }
-                    }
-                } else {
-                    if self.abort.is_aborted() {
-                        callback(AgentEvent::Aborted);
-                    }
-                    Ok(())
-                }
-            }
-            Err(e) => {
-                let _ = self.state.settle_dangling_tools();
-                callback(AgentEvent::Done);
-                Err(e)
+        // Only this boundary completes a turn. Intermediate requests, tools
+        // and compaction may report progress but never unlock the composer.
+        let result = self.run_loop(callback).await;
+        if result.is_err() {
+            self.state.repair_tool_pairing();
+            self.steer.clear();
+        }
+        match result {
+            Ok(()) => callback(AgentEvent::Done),
+            Err(e) if e == "aborted" => callback(AgentEvent::Aborted),
+            Err(message) => {
+                callback(AgentEvent::Error {
+                    message: message.clone(),
+                });
+                return Err(message);
             }
         }
+        Ok(())
     }
 
     pub async fn run_with_followups(
@@ -1125,33 +1021,9 @@ impl AgentLoop {
         self.run(user_message, callback).await?;
         for msg in follow_up_messages {
             if self.abort.is_aborted() {
-                callback(AgentEvent::Aborted);
-                return Ok(());
+                break;
             }
-            self.state.add_message(Message {
-                role: Role::User,
-                content: vec![Content {
-                    content_type: ContentType::Text,
-                    text: Some(msg),
-                    ..Default::default()
-                }],
-            });
-            match self.run_loop(callback).await {
-                Ok(()) => {}
-                Err(e) if e == "aborted" => {
-                    let (syn, drop) = self.state.repair_tool_pairing();
-                    if syn > 0 || drop > 0 {
-                        callback(AgentEvent::Status {
-                            message: format!(
-                                "repaired tool history on abort ({syn} synthesized, {drop} dropped)"
-                            ),
-                        });
-                    }
-                    callback(AgentEvent::Aborted);
-                    return Ok(());
-                }
-                Err(e) => return Err(e),
-            }
+            self.run_with_current_abort(&msg, callback).await?;
         }
         Ok(())
     }
@@ -1220,7 +1092,6 @@ impl AgentLoop {
     ) -> Result<(), String> {
         self.overflow_retried = false;
         self.blank_retries = 0;
-        self.stream_recoveries = 0;
         let tool_defs_json = serde_json::to_string(&self.tools.tool_defs()).unwrap_or_default();
 
         for _ in 0..self.max_iterations {
@@ -1243,14 +1114,7 @@ impl AgentLoop {
             let fraction = used as f64 / limit as f64;
 
             if fraction >= 0.95 {
-                callback(AgentEvent::Error {
-                    message: format!(
-                        "Context limit approaching ({used}/{limit} tokens, {:.0}%). \
-                         Use /compact or start a new session.",
-                        fraction * 100.0
-                    ),
-                });
-                return Err("Context limit exceeded".to_string());
+                return Err(format!("Context limit approaching ({used}/{limit} tokens). Use /compact or start a new session."));
             }
 
             if fraction >= 0.65 {
@@ -1267,20 +1131,13 @@ impl AgentLoop {
                 Ok(msg) => msg,
                 Err(e) if e == "aborted" => return Err(e),
                 Err(e) if !self.overflow_retried && Self::is_context_overflow(&e) => {
-                    callback(AgentEvent::Error {
+                    callback(AgentEvent::Status {
                         message: "Context overflow detected, compacting and retrying..."
                             .to_string(),
                     });
                     self.overflow_retried = true;
                     let _ = self.compact(callback).await;
                     continue;
-                }
-                Err(e) if Self::is_transport_failure_msg(&e) => {
-                    if self.recover_from_stream_failure(&e, callback).await {
-                        continue;
-                    }
-                    self.check_aborted()?;
-                    return Ok(());
                 }
                 Err(e) => return Err(e),
             };
@@ -1332,6 +1189,9 @@ impl AgentLoop {
                     });
                     continue;
                 }
+                if Self::is_blank_assistant(&assistant_msg) {
+                    return Err("Model returned no answer after two retries".into());
+                }
                 self.blank_retries = 0;
 
                 // Weak-model thrash: repeated "let me explore…" text turns with no tools.
@@ -1382,6 +1242,12 @@ impl AgentLoop {
                 }
                 self.state.add_assistant(&to_store);
 
+                // Steering received while the final answer streamed needs
+                // another model request, not a replay on the next user turn.
+                if self.inject_steer_messages(callback) {
+                    continue;
+                }
+
                 // Harness exit gates: refuse a narrative-only stop when cheap
                 // deterministic evidence says work remains. Bounded by strikes
                 // so a stuck model still stops after a few nudges.
@@ -1415,7 +1281,6 @@ impl AgentLoop {
                 if self.maybe_continue_for_goal(callback).await? {
                     continue;
                 }
-                callback(AgentEvent::Done);
                 return Ok(());
             }
 
@@ -1444,9 +1309,6 @@ impl AgentLoop {
             self.inject_steer_messages(callback);
         }
 
-        callback(AgentEvent::Error {
-            message: format!("Reached max iterations ({})", self.max_iterations),
-        });
         Err(format!("Reached max iterations ({})", self.max_iterations))
     }
 
@@ -1537,8 +1399,9 @@ impl AgentLoop {
             thinking,
         };
 
-        let mut last_err = None;
-        for attempt in 0..5u32 {
+        const MAX_RETRIES: u32 = 2;
+        let mut attempt = 0;
+        loop {
             self.check_aborted()?;
             match self
                 .abort
@@ -1555,6 +1418,7 @@ impl AgentLoop {
                     let mut thinking_signature: Option<String> = None;
                     let mut tool_blocks =
                         std::collections::BTreeMap::<usize, (Content, String)>::new();
+                    let mut last_err = None;
                     let usage: Option<Usage> = None;
                     let mut stop_reason: Option<StopReason> = None;
                     let model = String::new();
@@ -1619,7 +1483,12 @@ impl AgentLoop {
                                 }
                             }
                             Err(e) => {
-                                if Self::is_retryable(&e) && attempt < 4 {
+                                if Self::is_retryable(&e)
+                                    && attempt < MAX_RETRIES
+                                    && text_buf.is_empty()
+                                    && thinking_buf.is_empty()
+                                    && tool_blocks.is_empty()
+                                {
                                     last_err = Some(e);
                                     break;
                                 }
@@ -1631,8 +1500,13 @@ impl AgentLoop {
                     if let Some(err) = last_err.take() {
                         let delay = Self::retry_delay(&err, attempt);
                         callback(AgentEvent::Status {
-                            message: format!("stream retry {}/5 after {:?}…", attempt + 1, err),
+                            message: format!(
+                                "stream retry {}/{MAX_RETRIES} after {:?}…",
+                                attempt + 1,
+                                err
+                            ),
                         });
+                        attempt += 1;
                         self.abort.until_aborted(tokio::time::sleep(delay)).await?;
                         continue;
                     }
@@ -1669,21 +1543,21 @@ impl AgentLoop {
                         id: msg_id,
                     });
                 }
-                Err(e) if Self::is_retryable(&e) && attempt < 4 => {
+                Err(e) if Self::is_retryable(&e) && attempt < MAX_RETRIES => {
                     let delay = Self::retry_delay(&e, attempt);
                     callback(AgentEvent::Status {
-                        message: format!("stream retry {}/5 after {:?}…", attempt + 1, e),
+                        message: format!(
+                            "stream retry {}/{MAX_RETRIES} after {:?}…",
+                            attempt + 1,
+                            e
+                        ),
                     });
+                    attempt += 1;
                     self.abort.until_aborted(tokio::time::sleep(delay)).await?;
                 }
                 Err(e) => return Err(format!("stream error: {:?}", e)),
             }
         }
-
-        Err(format!(
-            "stream error after retries: {:?}",
-            last_err.unwrap_or(ProviderError::Other("unknown".into()))
-        ))
     }
 
     async fn execute_tools_sequential(

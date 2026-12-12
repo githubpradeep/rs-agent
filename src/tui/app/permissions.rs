@@ -176,14 +176,22 @@ impl App {
         widgets::render_modal_shell(frame, prompt_area, title, border_color, &self.palette, text);
     }
 
+    pub(super) fn restore_question_draft(&mut self) {
+        self.input = std::mem::take(&mut self.question_draft);
+        self.input_mode = if self.agent_turn_active {
+            InputMode::Waiting
+        } else {
+            InputMode::Insert
+        };
+    }
+
     pub(super) fn handle_question_key(&mut self, key: crossterm::event::KeyEvent) {
         match key.code {
             KeyCode::Esc => {
                 if let Some(pending) = self.pending_question.take() {
                     let _ = pending.reply_tx.send(QuestionReply::Cancelled);
                 }
-                self.input.clear();
-                self.input_mode = InputMode::Waiting;
+                self.restore_question_draft();
                 self.status = "question cancelled".to_string();
             }
             KeyCode::Enter => {
@@ -202,8 +210,7 @@ impl App {
                     };
                     let _ = pending.reply_tx.send(resolved);
                 }
-                self.input.clear();
-                self.input_mode = InputMode::Waiting;
+                self.restore_question_draft();
                 self.status = "answered".to_string();
             }
             KeyCode::Char(c) => self.input.push(c),

@@ -2,16 +2,50 @@
 //! input box.
 //!
 use super::*;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+/// Keep the insertion point visible, including for pasted multiline text.
+fn input_tail(text: &str, columns: usize) -> (&str, usize) {
+    let mut start = text.len();
+    let mut width = 0;
+    for (index, cluster) in text.grapheme_indices(true).rev() {
+        let next = width + cluster.width();
+        if next > columns {
+            break;
+        }
+        start = index;
+        width = next;
+    }
+    (&text[start..], width)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_input_keeps_whole_graphemes_and_reserves_cursor_space() {
+        assert_eq!(input_tail("abc界e\u{301}", 3), ("界e\u{301}", 3));
+        assert_eq!(input_tail("abc界", 1), ("", 0));
+        let lines = App::wrap_line(&Line::from("a界e\u{301}b"), 3);
+        assert_eq!(lines.iter().map(Line::width).collect::<Vec<_>>(), [3, 2]);
+    }
+}
 
 impl App {
     pub(super) fn render(&mut self, frame: &mut Frame) {
         let area = frame.area();
         self.hit_map.clear();
         self.console_area = None;
+        if area.width < 20 || area.height < 8 {
+            frame.render_widget(Paragraph::new("Resize terminal"), area);
+            return;
+        }
 
         let show_side =
             self.show_sessions_panel || self.show_timeline_panel || self.show_tree_panel;
-        let show_repl = self.show_repl_panel || !self.tool_output_tabs.is_empty();
+        let show_repl = self.show_repl_panel && area.height >= 13;
         let view = compute_view(
             area,
             LayoutOpts {
@@ -53,12 +87,6 @@ impl App {
                     rect,
                 );
             }
-        }
-        // Turn bar when Deep Context active
-        if self.tree_breadcrumb != "idle" {
-            let bar = tree_view::turn_bar_line(&self.tree_breadcrumb, &self.palette);
-            // Drawn into chat top via messages; keep side tree rich.
-            let _ = bar;
         }
         self.render_messages(frame, view.chat);
         if let Some(side) = view.side {
@@ -186,7 +214,6 @@ impl App {
             ""
         };
         let deep = self.tree_breadcrumb != "idle";
-        let session_short = SessionStore::short_id(&self.session_id).to_string();
         let mut token_str = if self.token_limit > 0 {
             let pct = self.token_used as f64 / self.token_limit as f64 * 100.0;
             if self.near_limit {
@@ -220,7 +247,6 @@ impl App {
             self.rlm_depth,
             deep,
             yolo,
-            &session_short,
             self.session_title.as_deref(),
             &self.goal_indicator,
             &token_str,
@@ -235,12 +261,9 @@ impl App {
     }
 
     fn render_footer(&mut self, frame: &mut Frame, area: Rect) {
-        let mut hints = format!(
-            " ^C quit · {} insert · /help · /keys",
-            self.keys.binding("insert")
-        );
-        if self.input_mode == InputMode::Waiting {
-            hints = " Esc abort · Tab console · PgUp/PgDn console scroll · Enter steer".to_string();
+        let mut hints = " / commands · @ files · Ctrl+C quit".to_string();
+        if self.input_mode == InputMode::Waiting && self.pending_permission.is_none() {
+            hints = " Esc stop · Enter steer · Tab output".to_string();
             if self.queued_steers > 0 {
                 hints.push_str(&format!(" · queued:{}", self.queued_steers));
             }
@@ -460,38 +483,35 @@ impl App {
     }
 
     fn wrap_line<'a>(line: &Line<'a>, max_width: usize) -> Vec<Line<'a>> {
-        let text_len: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
-        if text_len <= max_width {
+        if line.width() <= max_width {
             return vec![line.clone()];
         }
         let mut result = Vec::new();
-        let mut current_spans: Vec<Span> = Vec::new();
-        let mut current_chars = 0usize;
+        let mut row = Vec::new();
+        let mut width = 0;
         for span in &line.spans {
-            let span_chars: Vec<char> = span.content.chars().collect();
-            let remaining = max_width.saturating_sub(current_chars);
-            if span_chars.len() <= remaining {
-                current_spans.push(span.clone());
-                current_chars += span_chars.len();
-            } else {
-                let mut i = 0;
-                while i < span_chars.len() {
-                    let take = max_width
-                        .saturating_sub(current_chars)
-                        .min(span_chars.len() - i);
-                    let segment: String = span_chars[i..i + take].iter().collect();
-                    current_spans.push(Span::styled(segment, span.style));
-                    current_chars += take;
-                    i += take;
-                    if current_chars >= max_width {
-                        result.push(Line::from(std::mem::take(&mut current_spans)));
-                        current_chars = 0;
+            let mut start = 0;
+            for (index, cluster) in span.content.grapheme_indices(true) {
+                let cells = cluster.width();
+                if width > 0 && width + cells > max_width {
+                    if start < index {
+                        row.push(Span::styled(
+                            span.content[start..index].to_owned(),
+                            span.style,
+                        ));
                     }
+                    result.push(Line::from(std::mem::take(&mut row)));
+                    width = 0;
+                    start = index;
                 }
+                width += cells;
+            }
+            if start < span.content.len() {
+                row.push(Span::styled(span.content[start..].to_owned(), span.style));
             }
         }
-        if !current_spans.is_empty() {
-            result.push(Line::from(current_spans));
+        if !row.is_empty() {
+            result.push(Line::from(row));
         }
         result
     }
@@ -499,7 +519,7 @@ impl App {
     fn render_messages(&mut self, frame: &mut Frame, area: Rect) {
         self.chat_area_y = area.y;
         self.chat_rows = area.height as usize;
-        let max_width = (area.width as usize).saturating_sub(3).max(20);
+        let max_width = (area.width as usize).saturating_sub(1).max(1);
         let md = MarkdownStyle::from_palette(&self.palette);
         let mut lines: Vec<Line> = Vec::new();
         self.thinking_targets.clear();
@@ -677,11 +697,15 @@ impl App {
 
         let inner_height = (area.height as usize).saturating_sub(1);
         let total = lines.len();
-        if self.follow_bottom || self.scroll_offset + inner_height > total {
+        if self.follow_bottom || self.scroll_offset.saturating_add(inner_height) > total {
             self.scroll_offset = total.saturating_sub(inner_height);
         }
         let start = self.scroll_offset.min(total.saturating_sub(inner_height));
-        let visible_lines: Vec<Line> = lines.into_iter().skip(start).collect();
+        let visible_lines: Vec<Line> = lines
+            .into_iter()
+            .skip(start)
+            .take(area.height as usize)
+            .collect();
 
         let chat = Paragraph::new(visible_lines).block(
             Block::default()
@@ -718,13 +742,16 @@ impl App {
             self.input.clone()
         };
 
+        let display_text = display_text.replace('\n', " ↵ ").replace('\t', "    ");
+        let (visible, cursor_len) =
+            input_tail(&display_text, area.width.saturating_sub(3) as usize);
         let placeholder = if display_text.is_empty() && self.input_mode == InputMode::Insert {
             Span::styled(
-                " message, /command, @file, #dir…",
+                " Ask a question or describe a change…",
                 Style::default().fg(self.palette.overlay0),
             )
         } else {
-            Span::styled(display_text.clone(), Style::default().fg(self.palette.text))
+            Span::styled(visible, Style::default().fg(self.palette.text))
         };
 
         let input = Paragraph::new(Line::from(placeholder)).block(
@@ -744,21 +771,6 @@ impl App {
                 InputMode::Insert | InputMode::Waiting | InputMode::ApiKey | InputMode::Question
             )
         {
-            let cursor_len = if self.picker_active {
-                match self.picker_mode {
-                    PickerMode::File | PickerMode::Dir => {
-                        self.picker_prefix.chars().count() + 1 + self.picker_query.chars().count()
-                    }
-                    PickerMode::Skill
-                    | PickerMode::Prompt
-                    | PickerMode::Model
-                    | PickerMode::Provider => {
-                        self.picker_prefix.chars().count() + self.picker_query.chars().count()
-                    }
-                }
-            } else {
-                self.input.chars().count()
-            };
             let x = cursor_len
                 .saturating_add(1)
                 .min(usize::from(area.width - 2)) as u16;

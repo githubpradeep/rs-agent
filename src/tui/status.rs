@@ -120,7 +120,6 @@ pub fn render_header_line(
     depth: u32,
     deep: bool,
     yolo: &str,
-    session_short: &str,
     title: Option<&str>,
     goal: &str,
     tokens: &str,
@@ -145,7 +144,7 @@ pub fn render_header_line(
         mode.to_string(),
         Style::default().fg(palette.accent),
     ));
-    if depth > 0 {
+    if deep && depth > 0 {
         left.push(Span::styled(
             format!(" d{depth}"),
             Style::default().fg(palette.overlay1),
@@ -165,11 +164,7 @@ pub fn render_header_line(
             Style::default().fg(palette.warn),
         ));
     }
-    left.push(Span::styled(
-        format!(" {session_short}"),
-        Style::default().fg(palette.overlay0),
-    ));
-    if let Some(t) = title {
+    if let Some(t) = title.filter(|_| max_width >= 100) {
         if !t.is_empty() {
             left.push(Span::styled(
                 format!(" \"{}\"", ellipsize(t, 28)),

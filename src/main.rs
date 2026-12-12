@@ -101,7 +101,12 @@ fn maybe_run_first_launch_wizard(
     if cli.prompt.is_some() || cli.list_models || cli.list_sessions {
         return Ok(());
     }
-    if !Config::user_config_needs_wizard() {
+    if cli
+        .provider
+        .as_deref()
+        .is_some_and(rs_agent::ai::registry::has_configured_auth)
+        || !Config::user_config_needs_wizard()
+    {
         return Ok(());
     }
 
@@ -347,7 +352,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let json_mode = cli.mode.eq_ignore_ascii_case("json");
-        let mut has_error = false;
         agent
             .run(prompt, &mut |event| {
                 if json_mode {
@@ -365,7 +369,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             serde_json::json!({"type":"tool_result","id": id, "name": name, "content": result.content, "is_error": result.is_error})
                         }
                         rs_agent::agent::AgentEvent::Error { message } => {
-                            has_error = true;
                             serde_json::json!({"type":"error","message": message})
                         }
                         rs_agent::agent::AgentEvent::Status { message } => {
@@ -391,7 +394,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         rs_agent::agent::AgentEvent::Error { message } => {
                             eprintln!("\n[error] {}", message);
-                            has_error = true;
                         }
                         rs_agent::agent::AgentEvent::Status { message } => {
                             eprintln!("[{}]", message);
@@ -405,23 +407,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         if !json_mode {
             println!();
-            if !has_error {
-                println!("--- Final messages ---");
-                for msg in &agent.state().messages {
-                    let role = match msg.role {
-                        rs_agent::ai::types::Role::User => "user",
-                        rs_agent::ai::types::Role::Assistant => "assistant",
-                        rs_agent::ai::types::Role::Tool => "tool",
-                        rs_agent::ai::types::Role::System => "system",
-                    };
-                    for content in &msg.content {
-                        match &content.text {
-                            Some(text) if !text.is_empty() => println!("[{}] {}", role, text),
-                            _ => {}
-                        }
-                    }
-                }
-            }
         } else {
             println!(
                 "{}",

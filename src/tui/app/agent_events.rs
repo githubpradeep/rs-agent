@@ -51,18 +51,14 @@ impl App {
                         role: "assistant".to_string(),
                         text: String::new(),
                         thinking: None,
-                        show_thinking: true,
+                        show_thinking: false,
                         tool_blocks: Vec::new(),
                     });
                 }
                 if let Some(last) = self.messages.last_mut() {
-                    let was_empty = last.thinking.as_ref().map(|t| t.is_empty()).unwrap_or(true);
-                    let prev = last.thinking.take().unwrap_or_default();
-                    last.thinking = Some(prev + &thinking);
-                    // Auto-expand only when thinking first appears; respect click-to-hide after that.
-                    if was_empty {
-                        last.show_thinking = true;
-                    }
+                    last.thinking
+                        .get_or_insert_with(String::new)
+                        .push_str(&thinking);
                 }
                 self.status = "thinking...".to_string();
             }
@@ -79,8 +75,6 @@ impl App {
                     });
                     self.tool_output_tab = self.tool_output_tabs.len().saturating_sub(1);
                     self.console_scroll = 0;
-                    // Bottom console only — never steal chat width mid-turn.
-                    self.show_repl_panel = true;
                 }
                 // Open a live tool block in chat so the command is visible
                 // while the tool runs; input streams in via ToolUseDelta.
@@ -114,7 +108,7 @@ impl App {
                         tab.buffer = result.content.chars().take(4000).collect();
                     }
                 }
-                let mut full = result.content.clone();
+                let mut full = result.content;
                 if full.starts_with("Exit code: ") {
                     if let Some(rest) = full.split_once('\n').map(|x| x.1) {
                         full = rest.to_string();
@@ -212,68 +206,32 @@ impl App {
                     self.status = "STUCK".to_string();
                 }
             }
-            AgentEvent::Error { message } => {
-                let transport = message.to_lowercase().contains("stream error")
-                    || message.to_lowercase().contains("error sending request")
-                    || message.to_lowercase().contains("timed out")
-                    || message.to_lowercase().contains("timeout")
-                    || message.to_lowercase().contains("connection");
-                let exhausted = message.to_lowercase().contains("auto-retry exhausted");
-                if transport && !exhausted && self.provider_auto_continues < 3 {
-                    self.provider_auto_continues = self.provider_auto_continues.saturating_add(1);
-                    let n = self.provider_auto_continues;
-                    self.push_system(format!(
-                        "Provider hiccup: {message}\nAuto-continuing ({n}/3)…"
-                    ));
-                    self.status = "thinking...".to_string();
-                    self.tool_in_progress = None;
-                    self.input_mode = InputMode::Waiting;
-                    let _ = self.command_tx.send(AppCommand::Submit {
-                        text: "continue".into(),
-                    });
-                } else if transport {
-                    self.provider_auto_continues = 0;
-                    self.agent_turn_active = false;
-                    self.refresh_bg_running();
-                    self.push_system(format!(
-                        "Provider hiccup: {message}\n\
-                         Auto-retry exhausted — type continue (session stayed open)."
-                    ));
-                    self.status = "recover".to_string();
-                    self.input_mode = InputMode::Insert;
-                    self.tool_in_progress = None;
-                } else if let Some(last) = self.messages.last_mut() {
-                    last.text.push_str(&format!("\n❌ Error: {}", message));
-                    self.agent_turn_active = false;
-                    self.refresh_bg_running();
-                    self.status = "error".to_string();
-                    self.input_mode = InputMode::Insert;
-                    self.tool_in_progress = None;
-                } else {
-                    self.agent_turn_active = false;
-                    self.refresh_bg_running();
-                    self.status = "error".to_string();
-                    self.input_mode = InputMode::Insert;
-                    self.tool_in_progress = None;
-                }
+            AgentEvent::SaveFailed { message } => {
+                self.push_system(format!("Session not saved: {message}"))
             }
-            AgentEvent::TurnEnd { stop_reason: _ } => {
-                self.status = "ready".to_string();
-                self.unseen_done = true;
-                self.notify_done("turn end");
-            }
-            AgentEvent::Done => {
-                self.provider_auto_continues = 0;
+            AgentEvent::TurnEnd { .. } => {}
+            AgentEvent::Done | AgentEvent::Aborted | AgentEvent::Error { .. } => {
                 self.agent_turn_active = false;
                 self.refresh_bg_running();
-                self.status = "ready".to_string();
-                self.unseen_done = true;
                 self.input_mode = InputMode::Insert;
-                self.input.clear();
-                self.near_limit = false;
                 self.queued_steers = 0;
                 self.tool_in_progress = None;
-                self.notify_done("ready");
+                match event {
+                    AgentEvent::Error { message } => {
+                        self.status = "error".into();
+                        self.push_system(format!("Error: {message}"));
+                    }
+                    AgentEvent::Aborted => {
+                        self.status = "stopped".into();
+                        self.push_system("Stopped.");
+                    }
+                    _ => {
+                        self.status = "ready".into();
+                        self.unseen_done = true;
+                        self.near_limit = false;
+                        self.notify_done("ready");
+                    }
+                }
                 if self.show_sessions_panel {
                     self.sessions_panel
                         .refresh(&self.session_id, self.bg_running_session.as_deref());
@@ -332,7 +290,6 @@ impl App {
                     chunk.push('\n');
                 }
                 self.append_tool_tab_output("repl", &chunk);
-                self.show_repl_panel = true;
             }
             AgentEvent::ToolOutput { name, stream, text } => {
                 let cleaned = Self::sanitize_console_text(&text);
@@ -345,7 +302,6 @@ impl App {
                     chunk.push('\n');
                 }
                 self.append_tool_tab_output(&name, &chunk);
-                self.show_repl_panel = true;
             }
             AgentEvent::ContextWarning {
                 fraction: _,
@@ -388,43 +344,7 @@ impl App {
                     self.push_system(format!("Revert failed: {e}"));
                 }
             },
-            AgentEvent::Status { message } => {
-                if message.contains("stream failed") || message.contains("recovering") {
-                    if message.contains("stream failed") && message.contains("session ready") {
-                        if self.provider_auto_continues < 3 {
-                            self.provider_auto_continues =
-                                self.provider_auto_continues.saturating_add(1);
-                            let n = self.provider_auto_continues;
-                            self.push_system(format!("stream failed — auto-continuing ({n}/3)…"));
-                            self.input_mode = InputMode::Waiting;
-                            self.tool_in_progress = None;
-                            self.status = "thinking...".to_string();
-                            let _ = self.command_tx.send(AppCommand::Submit {
-                                text: "continue".into(),
-                            });
-                        } else {
-                            self.provider_auto_continues = 0;
-                            self.push_system("stream failed — auto-retry exhausted; type continue");
-                            self.input_mode = InputMode::Insert;
-                            self.tool_in_progress = None;
-                        }
-                    } else {
-                        self.input_mode = InputMode::Waiting;
-                        self.tool_in_progress = None;
-                    }
-                }
-                self.status = message;
-            }
-            AgentEvent::Aborted => {
-                if let Some(last) = self.messages.last_mut() {
-                    last.text.push_str("\n⊘ aborted");
-                }
-                self.agent_turn_active = false;
-                self.refresh_bg_running();
-                self.status = "aborted".to_string();
-                self.input_mode = InputMode::Insert;
-                self.tool_in_progress = None;
-            }
+            AgentEvent::Status { message } => self.status = message,
             AgentEvent::TreeUpdate { tree } => {
                 self.tree_breadcrumb = tree.breadcrumb();
                 self.tree_panel_text = tree.render();
@@ -488,11 +408,13 @@ impl App {
 
     pub(super) fn cycle_tool_output_tab(&mut self, delta: i32) {
         if self.tool_output_tabs.is_empty() {
-            self.show_repl_panel = true;
             self.status = "no tool outputs yet".into();
             return;
         }
-        self.show_repl_panel = true;
+        if !self.show_repl_panel {
+            self.show_repl_panel = true;
+            return;
+        }
         let n = self.tool_output_tabs.len() as i32;
         let cur = self.tool_output_tab as i32;
         self.tool_output_tab = ((cur + delta).rem_euclid(n)) as usize;
@@ -515,12 +437,10 @@ impl App {
             self.tool_output_tabs[idx].buffer.push_str(chunk);
             Self::trim_panel_utf8(&mut self.tool_output_tabs[idx].buffer, 64_000);
             self.tool_output_tab = idx;
-            self.show_repl_panel = true;
         } else {
             // Fallback single buffer if a tab was not opened.
             self.repl_panel.push_str(chunk);
             Self::trim_panel_utf8(&mut self.repl_panel, 64_000);
-            self.show_repl_panel = true;
         }
     }
 
@@ -556,17 +476,14 @@ impl App {
                 role: "assistant".into(),
                 text: String::new(),
                 thinking: None,
-                show_thinking: true,
+                show_thinking: false,
                 tool_blocks: Vec::new(),
             });
         }
         if let Some(last) = messages.last_mut() {
-            let was_empty = last.thinking.as_ref().map(|t| t.is_empty()).unwrap_or(true);
-            let prev = last.thinking.take().unwrap_or_default();
-            last.thinking = Some(prev + thinking);
-            if was_empty {
-                last.show_thinking = true;
-            }
+            last.thinking
+                .get_or_insert_with(String::new)
+                .push_str(thinking);
         }
     }
 }

@@ -430,8 +430,18 @@ impl SessionStore {
 
     pub fn save(&self, data: &SessionData) -> Result<(), String> {
         let path = self.session_path(&data.id);
-        let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
-        fs::write(&path, &json).map_err(|e| format!("Failed to save session: {}", e))
+        // Readers (including a second terminal) must see a complete transcript
+        // even when serialization, disk writes or the process fail mid-save.
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.dir).map_err(|e| e.to_string())?;
+        {
+            use std::io::{BufWriter, Write};
+            let mut writer = BufWriter::new(tmp.as_file_mut());
+            serde_json::to_writer_pretty(&mut writer, data).map_err(|e| e.to_string())?;
+            writer.flush().map_err(|e| e.to_string())?;
+        }
+        tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+        tmp.persist(path).map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn load(&self, id: &str) -> Result<SessionData, String> {

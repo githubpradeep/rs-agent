@@ -80,7 +80,7 @@ pub(super) fn api_messages_to_chat(messages: &[Message]) -> Vec<ChatMessage> {
                         role: "assistant".into(),
                         text,
                         thinking: thinking.clone(),
-                        show_thinking: thinking.as_ref().map(|t| !t.is_empty()).unwrap_or(false),
+                        show_thinking: false,
                         tool_blocks: Vec::new(),
                     });
                 }

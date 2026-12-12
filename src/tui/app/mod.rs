@@ -51,9 +51,7 @@ pub(crate) use std::time::{Duration, Instant};
 pub(crate) use walkdir::WalkDir;
 
 mod session_runtime;
-pub(crate) use session_runtime::{
-    spawn_session_runtime, turn_active_from_event, SessionRuntime, SessionRuntimeConfig,
-};
+pub(crate) use session_runtime::{spawn_session_runtime, SessionRuntime, SessionRuntimeConfig};
 
 #[derive(Clone)]
 struct ChatMessage {
@@ -108,20 +106,12 @@ enum PickerMode {
     Provider,
 }
 
-#[allow(dead_code)]
-/// Cross-thread commands for a session runtime. `SwitchSession` carries a full
-/// transcript, hence the allow for the size delta between variants.
-#[allow(clippy::large_enum_variant)]
 pub(crate) enum AppCommand {
     Submit {
         text: String,
     },
-    Steer {
-        text: String,
-    },
     Revert,
     Compact,
-    NewSession,
     ForkSession {
         label: Option<String>,
         /// Truncate to first N API messages before forking (timeline).
@@ -149,9 +139,6 @@ pub(crate) enum AppCommand {
     SetSystemPrompt {
         prompt: String,
     },
-    Init {
-        messages: Vec<Message>,
-    },
     GoalSet {
         condition: String,
     },
@@ -159,10 +146,6 @@ pub(crate) enum AppCommand {
     GoalPause,
     GoalResume,
     GoalStatus,
-    /// Persist the current session, then load another (atomic session switch).
-    SwitchSession {
-        data: SessionData,
-    },
     /// Force-save current session to disk.
     PersistSession,
     Exit,
@@ -212,6 +195,7 @@ pub struct App {
     pending_permission: Option<PendingPermission>,
     permission_rx: channel::Receiver<PendingPermission>,
     pending_question: Option<PendingQuestion>,
+    question_draft: String,
     question_rx: channel::Receiver<PendingQuestion>,
     trust_store: TrustStore,
     path_allows: PathAllowStore,
@@ -263,7 +247,6 @@ pub struct App {
     provider_name: String,
     timeout_secs: u64,
     /// Auto "continue" attempts after transport/timeout hiccups (Error path).
-    provider_auto_continues: u8,
     /// Cycle list of `provider/model` display strings (pi Ctrl+P).
     model_cycle: Vec<String>,
     model_cycle_index: usize,
@@ -495,6 +478,8 @@ impl App {
                 parent_id: None,
                 branch_label: None,
                 messages: Vec::new(),
+                total_input_tokens: 0,
+                total_output_tokens: 0,
                 goal: None,
                 todos: None,
             }
@@ -509,23 +494,7 @@ impl App {
         let trust_store = TrustStore::new();
         let path_allows = PathAllowStore::new();
 
-        let provider_banner = provider_name_for_banner.clone();
-        let mut initial_msgs = vec![ChatMessage {
-            role: "system".to_string(),
-            text: format!(
-                "**rs-agent** · Deep Context coding agent\n\
-                 `{provider}` / `{model}` · session `{session}`\n\n\
-                 Huge files stay in `/tree` — they don't blow the window\n\
-                 Type to start · `/` commands · `@` files · Esc abort · Enter steer",
-                provider = provider_banner,
-                model = model,
-                session = SessionStore::short_id(&session_id),
-            ),
-            thinking: None,
-            show_thinking: false,
-            tool_blocks: Vec::new(),
-        }];
-
+        let mut initial_msgs = Vec::new();
         if let Some(warn) = crate::agent::weak_model_user_warning(&model) {
             initial_msgs.push(ChatMessage {
                 role: "system".to_string(),
@@ -555,87 +524,7 @@ impl App {
             } else {
                 crate::tools::todowrite::clear();
             }
-            for msg in &resume_data.messages {
-                match &msg.role {
-                    crate::ai::types::Role::User => {
-                        let text = msg
-                            .content
-                            .first()
-                            .and_then(|c| c.text.as_deref())
-                            .unwrap_or("");
-                        if !text.is_empty() {
-                            initial_msgs.push(ChatMessage {
-                                role: "user".to_string(),
-                                text: text.to_string(),
-                                thinking: None,
-                                show_thinking: false,
-                                tool_blocks: Vec::new(),
-                            });
-                        }
-                    }
-                    crate::ai::types::Role::Assistant => {
-                        let mut text = String::new();
-                        let mut thinking: Option<String> = None;
-                        for c in &msg.content {
-                            match c.content_type {
-                                crate::ai::types::ContentType::Text => {
-                                    if let Some(ref t) = c.text {
-                                        text.push_str(t);
-                                    }
-                                }
-                                crate::ai::types::ContentType::ToolUse => {
-                                    let name = c.name.as_deref().unwrap_or("tool");
-                                    let input =
-                                        c.input.as_ref().map(|v| v.to_string()).unwrap_or_default();
-                                    let preview: String = input.chars().take(120).collect();
-                                    text.push_str(&format!("\n🛠 {} {}\n", name, preview));
-                                }
-                                crate::ai::types::ContentType::Thinking => {
-                                    if let Some(ref t) = c.thinking {
-                                        thinking = Some(t.clone());
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        if !text.is_empty() {
-                            initial_msgs.push(ChatMessage {
-                                role: "assistant".to_string(),
-                                text,
-                                thinking: thinking.clone(),
-                                show_thinking: thinking
-                                    .as_ref()
-                                    .map(|t| !t.is_empty())
-                                    .unwrap_or(false),
-                                tool_blocks: Vec::new(),
-                            });
-                        }
-                    }
-                    crate::ai::types::Role::Tool => {
-                        let name = msg
-                            .content
-                            .first()
-                            .and_then(|c| c.name.as_deref())
-                            .unwrap_or("tool");
-                        let result = msg
-                            .content
-                            .first()
-                            .and_then(|c| c.text.as_deref())
-                            .unwrap_or("");
-                        let preview: String = result.chars().take(200).collect();
-                        if !preview.is_empty() {
-                            initial_msgs.push(ChatMessage {
-                                role: "tool".to_string(),
-                                text: format!("✅ [{}] {}", name, preview),
-                                thinking: None,
-                                show_thinking: false,
-                                tool_blocks: Vec::new(),
-                            });
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            initial_msgs.extend(helpers::api_messages_to_chat(&resume_data.messages));
         } else {
             crate::tools::todowrite::clear();
         }
@@ -670,6 +559,7 @@ impl App {
             pending_permission: None,
             permission_rx,
             pending_question: None,
+            question_draft: String::new(),
             question_rx,
             trust_store,
             path_allows,
@@ -724,7 +614,6 @@ impl App {
             provider: provider_for_app,
             provider_name: provider_name_for_banner.clone(),
             timeout_secs,
-            provider_auto_continues: 0,
             model_cycle: {
                 let mut cycle: Vec<String> = crate::ai::registry::available_model_refs()
                     .into_iter()
@@ -831,58 +720,105 @@ impl App {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(&mut stdout))?;
 
-        loop {
-            terminal.draw(|f| self.render(f))?;
+        let mut dirty = true;
+        let mut last_frame = Instant::now();
+        while !self.should_exit {
+            if dirty
+                || (self.tool_in_progress.is_some()
+                    && last_frame.elapsed() >= Duration::from_millis(120))
+            {
+                terminal.draw(|f| self.render(f))?;
+                last_frame = Instant::now();
+                dirty = false;
+            }
 
-            if event::poll(Duration::from_millis(10))? {
+            // Batch bursts of keystrokes without starving worker events.
+            let wait = if self.agent_turn_active { 24 } else { 60 };
+            for i in 0..64 {
+                if !event::poll(Duration::from_millis(if i == 0 { wait } else { 0 }))? {
+                    break;
+                }
                 self.handle_event(event::read()?)?;
-            }
-
-            // Drain every session runtime; only paint events for the focused one.
-            for ev in self.pump_runtime_events() {
-                self.handle_agent_event(ev);
-            }
-
-            while let Ok((_idx, event)) = self.lsp_event_rx.try_recv() {
-                self.handle_agent_event(event);
-            }
-
-            self.poll_model_picker();
-
-            if let Ok(pending) = self.permission_rx.try_recv() {
-                let cwd = std::env::current_dir()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let is_trusted = self.approved || self.trust_store.is_trusted(&cwd);
-                let path_ok = {
-                    let target = extract_tool_path(&pending.request.tool_input);
-                    self.path_allows
-                        .allows(&cwd, &pending.request.tool_name, target.as_deref())
-                };
-                if is_trusted || path_ok || self.auto_allow(&pending.request.tool_name) {
-                    let _ = pending.reply_tx.send(PermissionReply::AllowOnce);
-                } else {
-                    let tool = pending.request.tool_name.clone();
-                    self.pending_permission = Some(pending);
-                    self.push_toast(Toast::blocked(
-                        "needs attention",
-                        format!("permission: {tool}"),
-                    ));
+                dirty = true;
+                if self.should_exit {
+                    break;
                 }
             }
 
-            if let Ok(pending) = self.question_rx.try_recv() {
-                self.input.clear();
-                self.input_mode = InputMode::Question;
-                self.status = "awaiting answer...".to_string();
-                let q = pending.request.question.clone();
-                self.pending_question = Some(pending);
-                self.push_toast(Toast::blocked("needs attention", format!("question: {q}")));
+            // Drain every session runtime; only paint events for the focused one.
+            let message_count = self.messages.len();
+            for ev in self.pump_runtime_events() {
+                self.handle_agent_event(ev);
+                dirty = true;
+            }
+            dirty |= self.messages.len() != message_count || self.toast.is_some();
+
+            while let Ok((_idx, event)) = self.lsp_event_rx.try_recv() {
+                self.handle_agent_event(event);
+                dirty = true;
+            }
+
+            if self.model_picker_rx.is_some() {
+                self.poll_model_picker();
+                dirty |= self.model_picker_rx.is_none();
+            }
+            if self
+                .pending_permission
+                .as_ref()
+                .is_some_and(|p| p.reply_tx.is_closed())
+            {
+                self.pending_permission = None;
+                dirty = true;
+            }
+            if self
+                .pending_question
+                .as_ref()
+                .is_some_and(|p| p.reply_tx.is_closed())
+            {
+                self.pending_question = None;
+                self.restore_question_draft();
+                dirty = true;
+            }
+            if self.pending_permission.is_none()
+                && self.pending_question.is_none()
+                && self.input_mode != InputMode::ApiKey
+            {
+                if let Ok(pending) = self.permission_rx.try_recv() {
+                    let cwd = std::env::current_dir()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let is_trusted = self.approved || self.trust_store.is_trusted(&cwd);
+                    let path_ok = {
+                        let target = extract_tool_path(&pending.request.tool_input);
+                        self.path_allows
+                            .allows(&cwd, &pending.request.tool_name, target.as_deref())
+                    };
+                    if is_trusted || path_ok || self.auto_allow(&pending.request.tool_name) {
+                        let _ = pending.reply_tx.send(PermissionReply::AllowOnce);
+                    } else {
+                        let tool = pending.request.tool_name.clone();
+                        self.pending_permission = Some(pending);
+                        dirty = true;
+                        self.push_toast(Toast::blocked(
+                            "needs attention",
+                            format!("permission: {tool}"),
+                        ));
+                    }
+                } else if let Ok(pending) = self.question_rx.try_recv() {
+                    dirty = true;
+                    self.question_draft = std::mem::take(&mut self.input);
+                    self.input_mode = InputMode::Question;
+                    self.status = "awaiting answer...".to_string();
+                    let q = pending.request.question.clone();
+                    self.pending_question = Some(pending);
+                    self.push_toast(Toast::blocked("needs attention", format!("question: {q}")));
+                }
             }
 
             if let Some(t) = self.toast.as_ref() {
                 if t.expired() {
                     self.toast = None;
+                    dirty = true;
                 }
             }
             if self.show_sessions_panel
@@ -891,10 +827,7 @@ impl App {
                 self.sessions_panel
                     .refresh(&self.session_id, self.bg_running_session.as_deref());
                 self.sessions_refresh_at = Instant::now();
-            }
-
-            if self.should_exit {
-                break;
+                dirty = true;
             }
         }
 
@@ -905,11 +838,9 @@ impl App {
         drop(terminal_mode);
         // Alternate screen is gone — print a durable resume hint.
         let short = SessionStore::short_id(&self.session_id);
-        let title = self.session_title.as_deref().unwrap_or("untitled");
-        eprintln!("Session saved: {} ({title})", self.session_id);
-        eprintln!("Resume:  rs-agent -r {short}");
-        eprintln!("Or:      rs-agent -r latest");
-        eprintln!("List:    rs-agent --list-sessions");
+        if SessionStore::new().load(&self.session_id).is_ok() {
+            eprintln!("Resume: rs-agent -r {short}");
+        }
         Ok(())
     }
 
@@ -1065,10 +996,11 @@ impl App {
                     self.update_picker_results();
                 } else {
                     match self.input_mode {
-                        InputMode::Insert
-                        | InputMode::Waiting
-                        | InputMode::ApiKey
-                        | InputMode::Question => {
+                        InputMode::Insert | InputMode::Waiting | InputMode::Question => {
+                            self.input
+                                .push_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
+                        }
+                        InputMode::ApiKey => {
                             self.input.push_str(text.replace(['\n', '\r'], "").as_str());
                         }
                         InputMode::Normal => {}
@@ -1151,12 +1083,23 @@ impl App {
         let mut bg_done: Vec<(String, AgentEvent)> = Vec::new();
         let mut bg_ids = Vec::new();
         for (id, rt) in self.runtimes.iter_mut() {
-            while let Ok((_idx, ev)) = rt.event_rx.try_recv() {
-                if let Some(active) = turn_active_from_event(&ev) {
-                    rt.turn_active = active;
-                    if !active {
-                        rt.offline_events.clear();
+            for _ in 0..256 {
+                let ev = match rt.event_rx.try_recv() {
+                    Ok(event) => event,
+                    Err(channel::TryRecvError::Disconnected) if !rt.stopped => {
+                        rt.stopped = true;
+                        AgentEvent::Error {
+                            message: "Session worker stopped. Use /new to continue.".into(),
+                        }
                     }
+                    Err(_) => break,
+                };
+                if matches!(
+                    ev,
+                    AgentEvent::Done | AgentEvent::Aborted | AgentEvent::Error { .. }
+                ) {
+                    rt.turn_active = false;
+                    rt.offline_events.clear();
                 }
                 let is_focused = id == &focused;
                 if is_focused {
@@ -1181,7 +1124,10 @@ impl App {
                     }
                     if matches!(
                         ev,
-                        AgentEvent::Done | AgentEvent::Aborted | AgentEvent::Error { .. }
+                        AgentEvent::Done
+                            | AgentEvent::Aborted
+                            | AgentEvent::Error { .. }
+                            | AgentEvent::SaveFailed { .. }
                     ) {
                         bg_done.push((id.clone(), ev));
                     }
@@ -1210,7 +1156,7 @@ impl App {
         for (id, event) in bg_done {
             let short = SessionStore::short_id(&id);
             match &event {
-                AgentEvent::Error { message } => {
+                AgentEvent::Error { message } | AgentEvent::SaveFailed { message } => {
                     self.push_toast(Toast::blocked(
                         "background error",
                         format!("{short}: {message}"),

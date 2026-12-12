@@ -750,7 +750,7 @@ impl App {
             72
         }
         .min(area.width.saturating_sub(2));
-        let height = picker_height + 2;
+        let height = (picker_height + 2).min(area.height);
         // Anchor near input (bottom) like a command palette
         let picker_area = Rect {
             x: area.x + 1,

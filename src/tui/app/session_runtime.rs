@@ -14,18 +14,61 @@ use std::time::Duration;
 use super::helpers::summarize_api_messages;
 use super::AppCommand;
 
-/// Exponential transport-retry backoff: 2s, 4s, 8s, 16s, capped at 30s.
-fn backoff_delay(attempt: u32) -> Duration {
-    Duration::from_millis((2_000u64.saturating_mul(1 << attempt.min(4))).min(30_000))
+struct SessionMeta {
+    id: String,
+    title: Option<String>,
+    created_at: String,
+    parent_id: Option<String>,
+    branch_label: Option<String>,
+}
+
+impl SessionMeta {
+    fn save(
+        &mut self,
+        store: &SessionStore,
+        agent_loop: &AgentLoop,
+        event_tx: &channel::Sender<AgentEvent>,
+    ) -> bool {
+        let state = agent_loop.state();
+        let mut data = SessionData {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            parent_id: self.parent_id.clone(),
+            branch_label: self.branch_label.clone(),
+            created_at: self.created_at.clone(),
+            updated_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            model: state.model.clone(),
+            provider: state.provider.clone(),
+            system_prompt: state.system_prompt.clone(),
+            messages: state.messages.clone(),
+            total_input_tokens: state.total_input_tokens,
+            total_output_tokens: state.total_output_tokens,
+            call_tree: serde_json::to_value(agent_loop.call_tree().snapshot()).ok(),
+            todos: Some(crate::tools::todowrite::snapshot()),
+            goal: state.goal.clone(),
+            project_root: None,
+        };
+        data.ensure_title();
+        data.stamp_project();
+        self.title = data.title.clone();
+        match store.save(&data) {
+            Ok(()) => true,
+            Err(message) => {
+                let _ = event_tx.send(AgentEvent::SaveFailed { message });
+                false
+            }
+        }
+    }
 }
 
 pub struct SessionRuntime {
     pub id: String,
     pub command_tx: channel::Sender<AppCommand>,
-    pub event_rx: channel::Receiver<(usize, AgentEvent)>,
+    pub event_rx: channel::Receiver<AgentEvent>,
     pub abort_flag: crate::agent::AbortFlag,
     pub steer_queue: crate::agent::SteerQueue,
     pub turn_active: bool,
+    pub stopped: bool,
     /// Stream events while this session was unfocused — replayed on re-attach.
     pub offline_events: Vec<AgentEvent>,
     /// True once the focused TUI has snapped chat for this runtime (includes user bubbles).
@@ -49,6 +92,8 @@ pub struct SessionRuntimeConfig {
     pub parent_id: Option<String>,
     pub branch_label: Option<String>,
     pub messages: Vec<Message>,
+    pub total_input_tokens: usize,
+    pub total_output_tokens: usize,
     pub goal: Option<crate::agent::goal::GoalState>,
     pub todos: Option<Vec<crate::tools::todowrite::TodoItem>>,
 }
@@ -95,6 +140,8 @@ impl SessionRuntimeConfig {
             parent_id: data.parent_id.clone(),
             branch_label: data.branch_label.clone(),
             messages: data.messages.clone(),
+            total_input_tokens: data.total_input_tokens,
+            total_output_tokens: data.total_output_tokens,
             goal,
             todos: data.todos.clone(),
         }
@@ -128,6 +175,8 @@ impl SessionRuntimeConfig {
             parent_id: None,
             branch_label: None,
             messages: Vec::new(),
+            total_input_tokens: 0,
+            total_output_tokens: 0,
             goal: None,
             todos: None,
         }
@@ -136,7 +185,7 @@ impl SessionRuntimeConfig {
 
 pub fn spawn_session_runtime(cfg: SessionRuntimeConfig) -> SessionRuntime {
     let (command_tx, command_rx) = channel::unbounded::<AppCommand>();
-    let (event_tx, event_rx) = channel::unbounded::<(usize, AgentEvent)>();
+    let (event_tx, event_rx) = channel::bounded::<AgentEvent>(1024);
     let abort_flag = crate::agent::AbortFlag::new();
     let steer_queue = crate::agent::SteerQueue::new();
     let abort_for_thread = abort_flag.clone();
@@ -154,29 +203,33 @@ pub fn spawn_session_runtime(cfg: SessionRuntimeConfig) -> SessionRuntime {
     let thinking_budget = cfg.thinking_budget;
     let system_prompt_for_thread = cfg.system_prompt;
     let permission_tx = cfg.permission_tx;
-    let session_id_for_thread = cfg.id;
-    let created_at_for_thread = cfg.created_at;
-    let title_for_thread = cfg.title;
-    let parent_for_thread = cfg.parent_id;
-    let branch_for_thread = cfg.branch_label;
+    let mut meta = SessionMeta {
+        id: cfg.id,
+        title: cfg.title,
+        created_at: cfg.created_at,
+        parent_id: cfg.parent_id,
+        branch_label: cfg.branch_label,
+    };
     let resume_msgs = cfg.messages;
     let resume_goal = cfg.goal;
     let resume_todos = cfg.todos;
 
-    std::thread::spawn(move || {
+    // A failed spawn drops both channel endpoints; the event pump reports
+    // the disconnect just as it would a worker that exited unexpectedly.
+    let _ = std::thread::Builder::new().name("agent-session".into()).spawn(move || {
         // Tool-output sink is thread-local; bash/repl readers run on tokio
         // worker threads, so install the sink there too — otherwise live
         // tool output is silently dropped before it reaches the TUI.
-        let (sink_tx, sink_rx) = crossbeam_channel::unbounded::<crate::agent::AgentEvent>();
         let rt = {
-            let worker_sink = sink_tx.clone();
-            tokio::runtime::Builder::new_multi_thread()
+            let worker_sink = event_tx.clone();
+            let Ok(rt) = tokio::runtime::Builder::new_multi_thread().worker_threads(2)
                 .enable_all()
                 .on_thread_start(move || {
                     crate::tools::output_sink::set_tool_output_sink(worker_sink.clone());
                 })
                 .build()
-                .expect("tokio runtime for session")
+                else { return; };
+            rt
         };
         rt.block_on(async move {
             let sp = system_prompt_for_thread
@@ -186,9 +239,11 @@ pub fn spawn_session_runtime(cfg: SessionRuntimeConfig) -> SessionRuntime {
                 .with_system_prompt(sp)
                 .with_thinking_budget(thinking_budget);
             state.goal = resume_goal;
+            state.total_input_tokens = cfg.total_input_tokens;
+            state.total_output_tokens = cfg.total_output_tokens;
 
-            for msg in &resume_msgs {
-                state.add_message(msg.clone());
+            for msg in resume_msgs {
+                state.add_message(msg);
             }
 
             if let Some(todos) = resume_todos {
@@ -210,17 +265,8 @@ pub fn spawn_session_runtime(cfg: SessionRuntimeConfig) -> SessionRuntime {
             if !approve {
                 agent_loop.set_permission_channel(permission_tx);
             }
-            // Bridge tool-emitted events onto this runtime's event channel.
-            // (sink_tx/sink_rx are created before the runtime; workers install
-            // their thread-local copy via on_thread_start.)
-            crate::tools::output_sink::set_tool_output_sink(sink_tx.clone());
-            let event_tx_bridge = event_tx.clone();
-            std::thread::spawn(move || {
-                while let Ok(ev) = sink_rx.recv() {
-                    let _ = event_tx_bridge.send((0, ev));
-                }
-            });
-            agent_loop = agent_loop.with_event_sink(sink_tx);
+            crate::tools::output_sink::set_tool_output_sink(event_tx.clone());
+            agent_loop = agent_loop.with_event_sink(event_tx.clone());
             crate::tools::register_default_tools_with_rlm(&mut agent_loop, max_rlm_depth);
             {
                 let mcp_cfg = crate::config::Config::load().mcp;
@@ -228,211 +274,98 @@ pub fn spawn_session_runtime(cfg: SessionRuntimeConfig) -> SessionRuntime {
                     let lines =
                         crate::mcp::attach_mcp_from_config(&mut agent_loop, &mcp_cfg).await;
                     for line in lines {
-                        let _ = event_tx.send((0, AgentEvent::Status { message: line }));
+                        let _ = event_tx.send(AgentEvent::Status { message: line });
                     }
                 }
             }
 
             let store = SessionStore::new();
             let mut snapshots = crate::tools::turn_snapshot::Snapshots::default();
-            let mut session_id_local = session_id_for_thread.clone();
-            let mut created_at_local = created_at_for_thread.clone();
-            let mut title_local = title_for_thread.clone();
-            let mut parent_id_local = parent_for_thread.clone();
-            let mut branch_label_local = branch_for_thread.clone();
-
             loop {
                 let cmd = command_rx.recv().unwrap_or(AppCommand::Exit);
                 match cmd {
                     AppCommand::Exit => break,
-                    AppCommand::Init { messages } => {
-                        for msg in messages {
-                            agent_loop.state_mut().add_message(msg);
-                        }
-                    }
                     AppCommand::Revert => {
                         let result = snapshots.restore_last_turn();
-                        let _ = event_tx.send((0, AgentEvent::RevertResult { result }));
-                    }
-                    AppCommand::Steer { text } => {
-                        steer_for_thread.push(text);
-                        let _ = event_tx.send((
-                            0,
-                            AgentEvent::Status {
-                                message: "steer queued".to_string(),
-                            },
-                        ));
+                        let _ = event_tx.send(AgentEvent::RevertResult { result });
                     }
                     AppCommand::Compact => {
                         abort_for_thread.clear();
                         let _ = agent_loop
                             .compact_now(&mut |event: AgentEvent| {
-                                let _ = event_tx.send((0, event));
+                                let _ = event_tx.send(event);
                             })
                             .await;
                     }
-                    AppCommand::NewSession => {
-                        agent_loop.clear_messages();
-                        agent_loop.clear_goal();
-                        agent_loop.state_mut().total_input_tokens = 0;
-                        agent_loop.state_mut().total_output_tokens = 0;
-                        abort_for_thread.clear();
-                        steer_for_thread.clear();
-                        crate::tools::todowrite::clear();
-                        session_id_local = SessionStore::generate_id();
-                        snapshots = Default::default();
-                        created_at_local =
-                            chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-                        title_local = None;
-                        parent_id_local = None;
-                        branch_label_local = None;
-                        let _ = event_tx.send((
-                            0,
-                            AgentEvent::SessionMeta {
-                                id: session_id_local.clone(),
-                                title: None,
-                            },
-                        ));
-                        let _ = event_tx.send((
-                            0,
-                            AgentEvent::ReloadTranscript {
-                                messages: Vec::new(),
-                            },
-                        ));
-                        let _ = event_tx.send((
-                            0,
-                            AgentEvent::GoalUpdate {
-                                summary: String::new(),
-                            },
-                        ));
-                        let _ = event_tx.send((
-                            0,
-                            AgentEvent::Status {
-                                message: format!("new session {}", session_id_local),
-                            },
-                        ));
-                    }
                     AppCommand::ForkSession { label, at } => {
-                        let now =
-                            chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-                        let s = agent_loop.state();
-                        let tree_snapshot =
-                            serde_json::to_value(agent_loop.call_tree().snapshot()).ok();
-                        let mut current = SessionData {
-                            id: session_id_local.clone(),
-                            title: title_local.clone(),
-                            parent_id: parent_id_local.clone(),
-                            branch_label: branch_label_local.clone(),
-                            created_at: created_at_local.clone(),
-                            updated_at: now,
-                            model: s.model.clone(),
-                            provider: s.provider.clone(),
-                            system_prompt: s.system_prompt.clone(),
-                            messages: s.messages.clone(),
-                            total_input_tokens: s.total_input_tokens,
-                            total_output_tokens: s.total_output_tokens,
-                            call_tree: tree_snapshot,
-                            todos: Some(crate::tools::todowrite::snapshot()),
-                            goal: s.goal.clone(),
-                            project_root: None,
-                        };
-                        current.ensure_title();
-                        current.stamp_project();
-                        let _ = store.save(&current);
-                        match store.fork_at(&session_id_local, at, label) {
+                        if !meta.save(&store, &agent_loop, &event_tx) { continue; }
+                        match store.fork_at(&meta.id, at, label) {
                             Ok(forked) => {
-                                session_id_local = forked.id.clone();
+                                meta.id = forked.id.clone();
                                 snapshots = Default::default();
-                                created_at_local = forked.created_at.clone();
-                                title_local = forked.title.clone();
-                                parent_id_local = forked.parent_id.clone();
-                                branch_label_local = forked.branch_label.clone();
+                                meta.created_at = forked.created_at.clone();
+                                meta.title = forked.title.clone();
+                                meta.parent_id = forked.parent_id.clone();
+                                meta.branch_label = forked.branch_label.clone();
                                 agent_loop.state_mut().messages = forked.messages.clone();
                                 agent_loop.state_mut().goal = forked.goal.clone();
-                                let _ = event_tx.send((
-                                    0,
-                                    AgentEvent::SessionMeta {
-                                        id: session_id_local.clone(),
-                                        title: title_local.clone(),
-                                    },
-                                ));
+                                let _ = event_tx.send(AgentEvent::SessionMeta {
+                                        id: meta.id.clone(),
+                                        title: meta.title.clone(),
+                                    });
                                 if let Some(ref g) = forked.goal {
-                                    let _ = event_tx.send((
-                                        0,
-                                        AgentEvent::GoalUpdate {
+                                    let _ = event_tx.send(AgentEvent::GoalUpdate {
                                             summary: format!(
                                                 "{}: {}",
                                                 g.status.as_str(),
                                                 g.condition
                                             ),
-                                        },
-                                    ));
+                                        });
                                 }
-                                let _ = event_tx.send((
-                                    0,
-                                    AgentEvent::ReloadTranscript {
+                                let _ = event_tx.send(AgentEvent::ReloadTranscript {
                                         messages: forked.messages.clone(),
-                                    },
-                                ));
-                                let _ = event_tx.send((
-                                    0,
-                                    AgentEvent::TimelineSnapshot {
+                                    });
+                                let _ = event_tx.send(AgentEvent::TimelineSnapshot {
                                         entries: summarize_api_messages(&forked.messages),
-                                    },
-                                ));
-                                let _ = event_tx.send((
-                                    0,
-                                    AgentEvent::Status {
+                                    });
+                                let _ = event_tx.send(AgentEvent::Status {
                                         message: format!(
                                             "forked → {} (parent {}){}",
-                                            session_id_local,
-                                            parent_id_local.as_deref().unwrap_or("?"),
+                                            meta.id,
+                                            meta.parent_id.as_deref().unwrap_or("?"),
                                             at.map(|n| format!(" @{n}")).unwrap_or_default()
                                         ),
-                                    },
-                                ));
+                                    });
                             }
                             Err(e) => {
-                                let _ = event_tx.send((
-                                    0,
-                                    AgentEvent::Error {
+                                let _ = event_tx.send(AgentEvent::Error {
                                         message: format!("fork failed: {e}"),
-                                    },
-                                ));
+                                    });
                             }
                         }
                     }
                     AppCommand::RequestTimeline => {
                         let entries = summarize_api_messages(&agent_loop.state().messages);
-                        let _ = event_tx.send((0, AgentEvent::TimelineSnapshot { entries }));
+                        let _ = event_tx.send(AgentEvent::TimelineSnapshot { entries });
                     }
                     AppCommand::SetModel { model } => {
                         agent_loop.set_model(model.clone());
-                        let _ = event_tx.send((
-                            0,
-                            AgentEvent::Status {
+                        let _ = event_tx.send(AgentEvent::Status {
                                 message: format!("model set to {model}"),
-                            },
-                        ));
+                            });
                     }
                     AppCommand::SetProvider { provider, model } => {
                         let pname = provider.name().to_string();
                         agent_loop.set_provider_and_model(provider, model.clone());
-                        let _ = event_tx.send((
-                            0,
-                            AgentEvent::Status {
+                        let _ = event_tx.send(AgentEvent::Status {
                                 message: format!("provider {pname} · model {model}"),
-                            },
-                        ));
+                            });
                     }
                     AppCommand::SetMode { mode } => {
                         agent_loop.state_mut().set_mode(mode);
-                        let _ = event_tx.send((
-                            0,
-                            AgentEvent::Status {
+                        let _ = event_tx.send(AgentEvent::Status {
                                 message: format!("mode set to {}", mode.as_str()),
-                            },
-                        ));
+                            });
                     }
                     AppCommand::SetSkillTools { tools } => {
                         let note = if tools.is_empty() {
@@ -443,44 +376,32 @@ pub fn spawn_session_runtime(cfg: SessionRuntimeConfig) -> SessionRuntime {
                             agent_loop.state_mut().set_skill_tools(tools);
                             format!("skill tools: [{joined}]")
                         };
-                        let _ = event_tx.send((0, AgentEvent::Status { message: note }));
+                        let _ = event_tx.send(AgentEvent::Status { message: note });
                     }
                     AppCommand::SetSystemPrompt { prompt } => {
                         agent_loop.state_mut().system_prompt = prompt;
-                        let _ = event_tx.send((
-                            0,
-                            AgentEvent::Status {
+                        let _ = event_tx.send(AgentEvent::Status {
                                 message: "system prompt rebuilt".to_string(),
-                            },
-                        ));
+                            });
                     }
                     AppCommand::GoalSet { condition } => {
                         agent_loop.set_goal(condition.clone());
-                        let _ = event_tx.send((
-                            0,
-                            AgentEvent::GoalUpdate {
+                        let _ = event_tx.send(AgentEvent::GoalUpdate {
                                 summary: format!("active: {condition}"),
-                            },
-                        ));
-                        let _ = event_tx.send((
-                            0,
-                            AgentEvent::Status {
+                            });
+                        let _ = event_tx.send(AgentEvent::Status {
                                 message: "◎ /goal set — starting turn".into(),
-                            },
-                        ));
+                            });
                     }
                     AppCommand::GoalClear => {
                         let msg = match agent_loop.clear_goal() {
                             Some(g) => format!("Goal cleared: {}", g.condition),
                             None => "No goal set".into(),
                         };
-                        let _ = event_tx.send((
-                            0,
-                            AgentEvent::GoalUpdate {
+                        let _ = event_tx.send(AgentEvent::GoalUpdate {
                                 summary: String::new(),
-                            },
-                        ));
-                        let _ = event_tx.send((0, AgentEvent::Status { message: msg }));
+                            });
+                        let _ = event_tx.send(AgentEvent::Status { message: msg });
                     }
                     AppCommand::GoalPause => {
                         let msg = if agent_loop.pause_goal() {
@@ -488,13 +409,10 @@ pub fn spawn_session_runtime(cfg: SessionRuntimeConfig) -> SessionRuntime {
                         } else {
                             "No active goal to pause".into()
                         };
-                        let _ = event_tx.send((
-                            0,
-                            AgentEvent::GoalUpdate {
+                        let _ = event_tx.send(AgentEvent::GoalUpdate {
                                 summary: "paused".into(),
-                            },
-                        ));
-                        let _ = event_tx.send((0, AgentEvent::Status { message: msg }));
+                            });
+                        let _ = event_tx.send(AgentEvent::Status { message: msg });
                     }
                     AppCommand::GoalResume => {
                         let msg = if agent_loop.resume_goal() {
@@ -508,8 +426,8 @@ pub fn spawn_session_runtime(cfg: SessionRuntimeConfig) -> SessionRuntime {
                             .as_ref()
                             .map(|g| format!("{}: {}", g.status.as_str(), g.condition))
                             .unwrap_or_default();
-                        let _ = event_tx.send((0, AgentEvent::GoalUpdate { summary }));
-                        let _ = event_tx.send((0, AgentEvent::Status { message: msg }));
+                        let _ = event_tx.send(AgentEvent::GoalUpdate { summary });
+                        let _ = event_tx.send(AgentEvent::Status { message: msg });
                     }
                     AppCommand::GoalStatus => {
                         let s = agent_loop.state();
@@ -519,299 +437,55 @@ pub fn spawn_session_runtime(cfg: SessionRuntimeConfig) -> SessionRuntime {
                             }
                             None => "No goal set. Usage: /goal <condition>".into(),
                         };
-                        let _ = event_tx.send((0, AgentEvent::Status { message: msg.clone() }));
-                        let _ = event_tx.send((
-                            0,
-                            AgentEvent::GoalUpdate {
+                        let _ = event_tx.send(AgentEvent::Status { message: msg.clone() });
+                        let _ = event_tx.send(AgentEvent::GoalUpdate {
                                 summary: format!("STATUS\n{msg}"),
-                            },
-                        ));
-                    }
-                    AppCommand::SwitchSession { data } => {
-                        let target_id = data.id.clone();
-                        {
-                            let now = chrono::Local::now()
-                                .format("%Y-%m-%d %H:%M:%S")
-                                .to_string();
-                            let s = agent_loop.state();
-                            let tree_snapshot =
-                                serde_json::to_value(agent_loop.call_tree().snapshot()).ok();
-                            let mut session_data = SessionData {
-                                id: session_id_local.clone(),
-                                title: title_local.clone(),
-                                parent_id: parent_id_local.clone(),
-                                branch_label: branch_label_local.clone(),
-                                created_at: created_at_local.clone(),
-                                updated_at: now,
-                                model: s.model.clone(),
-                                provider: s.provider.clone(),
-                                system_prompt: s.system_prompt.clone(),
-                                messages: s.messages.clone(),
-                                total_input_tokens: s.total_input_tokens,
-                                total_output_tokens: s.total_output_tokens,
-                                call_tree: tree_snapshot,
-                                todos: Some(crate::tools::todowrite::snapshot()),
-                                goal: s.goal.clone(),
-                                project_root: None,
-                            };
-                            session_data.ensure_title();
-                            session_data.stamp_project();
-                            let _ = store.save(&session_data);
-                        }
-                        let data = store.load(&target_id).unwrap_or(data);
-                        abort_for_thread.clear();
-                        steer_for_thread.clear();
-                        agent_loop.clear_messages();
-                        if session_id_local != data.id {
-                            snapshots = Default::default();
-                        }
-                        session_id_local = data.id.clone();
-                        created_at_local = data.created_at.clone();
-                        title_local = data.title.clone();
-                        parent_id_local = data.parent_id.clone();
-                        branch_label_local = data.branch_label.clone();
-                        if !data.system_prompt.trim().is_empty() {
-                            agent_loop.state_mut().system_prompt = data.system_prompt.clone();
-                        }
-                        agent_loop.state_mut().goal = data.goal.clone();
-                        agent_loop.state_mut().total_input_tokens = data.total_input_tokens;
-                        agent_loop.state_mut().total_output_tokens = data.total_output_tokens;
-                        if let Some(todos) = data.todos.clone() {
-                            crate::tools::todowrite::restore(todos);
-                        } else {
-                            crate::tools::todowrite::clear();
-                        }
-                        agent_loop.state_mut().messages = data.messages.clone();
-                        let msg_count = data.messages.len();
-                        let _ = event_tx.send((
-                            0,
-                            AgentEvent::SessionMeta {
-                                id: data.id.clone(),
-                                title: data.title.clone(),
-                            },
-                        ));
-                        let _ = event_tx.send((
-                            0,
-                            AgentEvent::ReloadTranscript {
-                                messages: data.messages.clone(),
-                            },
-                        ));
-                        if let Some(ref g) = data.goal {
-                            let _ = event_tx.send((
-                                0,
-                                AgentEvent::GoalUpdate {
-                                    summary: format!("◎ /goal {}", g.status.as_str()),
-                                },
-                            ));
-                        } else {
-                            let _ = event_tx.send((
-                                0,
-                                AgentEvent::GoalUpdate {
-                                    summary: String::new(),
-                                },
-                            ));
-                        }
-                        let _ = event_tx.send((
-                            0,
-                            AgentEvent::Status {
-                                message: format!(
-                                    "switched to {} ({msg_count} msgs)",
-                                    data.id
-                                ),
-                            },
-                        ));
+                            });
                     }
                     AppCommand::PersistSession => {
-                        let now =
-                            chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-                        let s = agent_loop.state();
-                        let tree_snapshot =
-                            serde_json::to_value(agent_loop.call_tree().snapshot()).ok();
-                        let mut session_data = SessionData {
-                            id: session_id_local.clone(),
-                            title: title_local.clone(),
-                            parent_id: parent_id_local.clone(),
-                            branch_label: branch_label_local.clone(),
-                            created_at: created_at_local.clone(),
-                            updated_at: now,
-                            model: s.model.clone(),
-                            provider: s.provider.clone(),
-                            system_prompt: s.system_prompt.clone(),
-                            messages: s.messages.clone(),
-                            total_input_tokens: s.total_input_tokens,
-                            total_output_tokens: s.total_output_tokens,
-                            call_tree: tree_snapshot,
-                            todos: Some(crate::tools::todowrite::snapshot()),
-                            goal: s.goal.clone(),
-                            project_root: None,
-                        };
-                        session_data.ensure_title();
-                        session_data.stamp_project();
-                        title_local = session_data.title.clone();
-                        let _ = store.save(&session_data);
-                        let _ = event_tx.send((
-                            0,
-                            AgentEvent::Status {
-                                message: format!("persisted session {session_id_local}"),
-                            },
-                        ));
+                        if !meta.save(&store, &agent_loop, &event_tx) { continue; }
+                        let _ = event_tx.send(AgentEvent::Status {
+                                message: format!("persisted session {}", meta.id),
+                            });
                     }
                     AppCommand::SetTitle { title } => {
-                        title_local = Some(title.clone());
-                        let now =
-                            chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-                        let s = agent_loop.state();
-                        let tree_snapshot =
-                            serde_json::to_value(agent_loop.call_tree().snapshot()).ok();
-                        let mut session_data = SessionData {
-                            id: session_id_local.clone(),
-                            title: title_local.clone(),
-                            parent_id: parent_id_local.clone(),
-                            branch_label: branch_label_local.clone(),
-                            created_at: created_at_local.clone(),
-                            updated_at: now,
-                            model: s.model.clone(),
-                            provider: s.provider.clone(),
-                            system_prompt: s.system_prompt.clone(),
-                            messages: s.messages.clone(),
-                            total_input_tokens: s.total_input_tokens,
-                            total_output_tokens: s.total_output_tokens,
-                            call_tree: tree_snapshot,
-                            todos: Some(crate::tools::todowrite::snapshot()),
-                            goal: s.goal.clone(),
-                            project_root: None,
-                        };
-                        session_data.stamp_project();
-                        let _ = store.save(&session_data);
-                        let _ = event_tx.send((
-                            0,
-                            AgentEvent::Status {
+                        meta.title = Some(title.clone());
+                        if !meta.save(&store, &agent_loop, &event_tx) { continue; }
+                        let _ = event_tx.send(AgentEvent::Status {
                                 message: format!("renamed to \"{title}\""),
-                            },
-                        ));
+                            });
                     }
                     AppCommand::Submit { text } => {
                         snapshots.begin_turn();
-                        const MAX_WALL_RETRIES: u32 = 3;
-                        let mut prompt = text;
-                        let mut wall_attempt = 0u32;
-                        loop {
-                            let result = tokio::time::timeout(
-                                timeout,
-                                snapshots.scope(agent_loop.run_with_current_abort(&prompt, &mut |event: AgentEvent| {
-                                    let _ = event_tx.send((0, event));
-                                })),
-                            )
-                            .await;
-                            match result {
-                                Ok(Ok(())) => {
-                                    let _ = event_tx.send((
-                                        0,
-                                        AgentEvent::TreeUpdate {
-                                            tree: agent_loop.call_tree().clone(),
-                                        },
-                                    ));
-                                    break;
+                        // Save before notifying the UI that the turn finished.
+                        let mut outcome = None;
+                        let result = tokio::time::timeout(
+                            timeout,
+                            snapshots.scope(agent_loop.run_with_current_abort(&text, &mut |event| {
+                                if matches!(event, AgentEvent::Done | AgentEvent::Aborted | AgentEvent::Error { .. }) {
+                                    outcome = Some(event);
+                                } else {
+                                    let _ = event_tx.send(event);
                                 }
-                                Ok(Err(e)) => {
-                                    let transport =
-                                        crate::agent::AgentLoop::is_transport_failure_msg(&e);
-                                    if transport && wall_attempt < MAX_WALL_RETRIES {
-                                        wall_attempt += 1;
-                                        let _ = agent_loop.state_mut().settle_dangling_tools();
-                                        let _ = agent_loop.state_mut().repair_tool_pairing();
-                                        let delay = backoff_delay(wall_attempt.saturating_sub(1));
-                                        let _ = event_tx.send((
-                                            0,
-                                            AgentEvent::Status {
-                                                message: format!(
-                                                    "provider error — auto-continuing ({wall_attempt}/{MAX_WALL_RETRIES}) in {}s… ({e})",
-                                                    delay.as_secs()
-                                                ),
-                                            },
-                                        ));
-                                        if abort_for_thread.until_aborted(tokio::time::sleep(delay)).await.is_err() {
-                                            let _ = event_tx.send((0, AgentEvent::Aborted));
-                                            break;
-                                        }
-                                        prompt = "continue".to_string();
-                                        continue;
-                                    }
-                                    let _ = event_tx.send((
-                                        0,
-                                        AgentEvent::Error {
-                                            message: format!("{e} (auto-retry exhausted)"),
-                                        },
-                                    ));
-                                    break;
-                                }
-                                Err(_) => {
-                                    let _ = agent_loop.state_mut().settle_dangling_tools();
-                                    let _ = agent_loop.state_mut().repair_tool_pairing();
-                                    wall_attempt += 1;
-                                    if wall_attempt <= MAX_WALL_RETRIES {
-                                        let delay = backoff_delay(wall_attempt.saturating_sub(1));
-                                        let _ = event_tx.send((
-                                            0,
-                                            AgentEvent::Status {
-                                                message: format!(
-                                                    "wall timeout after {timeout_secs}s — auto-continuing ({wall_attempt}/{MAX_WALL_RETRIES}) in {}s…",
-                                                    delay.as_secs()
-                                                ),
-                                            },
-                                        ));
-                                        if abort_for_thread.until_aborted(tokio::time::sleep(delay)).await.is_err() {
-                                            let _ = event_tx.send((0, AgentEvent::Aborted));
-                                            break;
-                                        }
-                                        prompt = "continue".to_string();
-                                        continue;
-                                    }
-                                    let _ = event_tx.send((
-                                        0,
-                                        AgentEvent::Error {
-                                            message: format!(
-                                                "Request timed out after {timeout_secs}s (auto-retry exhausted)"
-                                            ),
-                                        },
-                                    ));
-                                    break;
-                                }
-                            }
+                            })),
+                        ).await;
+                        if result.is_err() {
+                            agent_loop.state_mut().repair_tool_pairing();
+                            steer_for_thread.clear();
+                            outcome = Some(AgentEvent::Error {
+                                message: format!("Turn timed out after {timeout_secs}s. Check completed changes before continuing."),
+                            });
                         }
-                        let now =
-                            chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-                        let s = agent_loop.state();
-                        let tree_snapshot =
-                            serde_json::to_value(agent_loop.call_tree().snapshot()).ok();
-                        let mut session_data = SessionData {
-                            id: session_id_local.clone(),
-                            title: title_local.clone(),
-                            parent_id: parent_id_local.clone(),
-                            branch_label: branch_label_local.clone(),
-                            created_at: created_at_local.clone(),
-                            updated_at: now,
-                            model: s.model.clone(),
-                            provider: s.provider.clone(),
-                            system_prompt: s.system_prompt.clone(),
-                            messages: s.messages.clone(),
-                            total_input_tokens: s.total_input_tokens,
-                            total_output_tokens: s.total_output_tokens,
-                            call_tree: tree_snapshot,
-                            todos: Some(crate::tools::todowrite::snapshot()),
-                            goal: s.goal.clone(),
-                            project_root: None,
-                        };
-                        session_data.ensure_title();
-                        session_data.stamp_project();
-                        title_local = session_data.title.clone();
-                        if let Some(ref t) = title_local {
-                            let _ = event_tx.send((
-                                0,
-                                AgentEvent::TitleUpdate { title: t.clone() },
-                            ));
+                        let _ = event_tx.send(AgentEvent::TreeUpdate {
+                            tree: agent_loop.call_tree().clone(),
+                        });
+                        meta.save(&store, &agent_loop, &event_tx);
+                        if let Some(ref t) = meta.title {
+                            let _ = event_tx.send(AgentEvent::TitleUpdate { title: t.clone() });
                         }
-                        let _ = store.save(&session_data);
+                        let _ = event_tx.send(outcome.unwrap_or_else(|| AgentEvent::Error {
+                            message: "Turn ended without a result".into(),
+                        }));
                     }
                 }
             }
@@ -825,27 +499,8 @@ pub fn spawn_session_runtime(cfg: SessionRuntimeConfig) -> SessionRuntime {
         abort_flag,
         steer_queue,
         turn_active: false,
+        stopped: false,
         offline_events: Vec::new(),
         has_ui_snapshot: false,
-    }
-}
-
-/// Whether an agent event marks a turn as active / finished.
-///
-/// Only explicit completion clears activity. Do **not** treat `TurnEnd` /
-/// `TreeUpdate` as active — those often arrive after `Done` and would leave
-/// `turn_active` stuck true (UI shows "thinking..." after switch).
-pub fn turn_active_from_event(ev: &AgentEvent) -> Option<bool> {
-    match ev {
-        AgentEvent::TextDelta { .. }
-        | AgentEvent::ThinkingDelta { .. }
-        | AgentEvent::ToolUseStart { .. }
-        | AgentEvent::ToolUseDelta { .. }
-        | AgentEvent::ToolResult { .. }
-        | AgentEvent::ToolOutput { .. }
-        | AgentEvent::ReplOutput { .. }
-        | AgentEvent::Compacting => Some(true),
-        AgentEvent::Done | AgentEvent::Aborted | AgentEvent::Error { .. } => Some(false),
-        _ => None,
     }
 }

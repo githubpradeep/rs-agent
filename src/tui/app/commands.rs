@@ -747,6 +747,12 @@ impl App {
             .send(AppCommand::Submit { text: expanded })
             .is_err()
         {
+            if let Some(rt) = self.runtimes.get_mut(&self.session_id) {
+                rt.turn_active = false;
+            }
+            self.messages
+                .truncate(self.messages.len().saturating_sub(2));
+            self.input = text;
             self.agent_turn_active = false;
             self.input_mode = InputMode::Insert;
             self.status = "session worker stopped".into();
